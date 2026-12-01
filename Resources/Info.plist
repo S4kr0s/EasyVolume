@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>de.sakros.EasyVolume</string>
+    <key>CFBundleName</key>
+    <string>EasyVolume</string>
+    <key>CFBundleDisplayName</key>
+    <string>EasyVolume</string>
+    <key>CFBundleExecutable</key>
+    <string>EasyVolume</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.0.0</string>
+    <key>CFBundleVersion</key>
+    <string>0</string>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleLocalizations</key>
+    <array>
+        <string>en</string>
+        <string>de</string>
+    </array>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.utilities</string>
+    <key>NSHumanReadableCopyright</key>
+    <string>© 2026 Philipp Schlösser. GPL-3.0.</string>
+    <key>SUFeedURL</key>
+    <string>https://github.com/S4kr0s/EasyVolume/releases/latest/download/appcast.xml</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>15.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>EasyVolume needs to capture app audio so it can change each app's volume and apply limiters.</string>
+</dict>
+</plist>

@@ -1,0 +1,21 @@
+name: Feature request
+description: Suggest something EasyVolume could do.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What would you like to do?
+      description: The task or situation, and what gets in the way today.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: How could EasyVolume help?
+      description: Your idea, if you have one. Screenshots or examples from other apps are welcome.
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version
+      description: Apple menu → About This Mac.

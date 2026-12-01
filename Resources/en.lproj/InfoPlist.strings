@@ -1,0 +1,2 @@
+"NSAudioCaptureUsageDescription" = "EasyVolume needs to capture app audio so it can change each app's volume and apply limiters.";
+"NSHumanReadableCopyright" = "© 2026 Philipp Schlösser. GPL-3.0.";
