@@ -6,6 +6,8 @@ EasyVolume is not affiliated with, endorsed by or sponsored by Discord Inc. Disc
 
 ## Turn it on
 
+Because EasyVolume is open source, it can't ship a Discord client secret. You create your own free Discord application once:
+
 1. Open EasyVolume's settings and turn on **Advanced → Show Discord voice channel**. A Discord section appears in the mixer.
 2. Create an application at https://discord.com/developers/applications (New Application).
 3. Under **OAuth2**, add the redirect `http://localhost` and save.
@@ -23,10 +25,10 @@ In the Discord section, open the credentials and click **Forget**. That deletes 
 
 ## What it sends where
 
-- discord.com: once at authorization and whenever the access token is renewed (OAuth token exchange).
-- cdn.discordapp.com: the avatars of the people in your channel.
+- `discord.com` (`/api/oauth2/token`): once at authorization and whenever the access token is renewed (OAuth token exchange).
+- `cdn.discordapp.com`: the avatars of the people in your channel.
 
-The client secret and tokens are stored in your Keychain. Turning the view off stops all of this; turning it on again reuses the stored credentials.
+The client secret and tokens are stored in your macOS Keychain (service `de.sakros.EasyVolume.discord`). Turning the view off stops all of this; turning it on again reuses the stored credentials.
 
 ## How the meters work
 
