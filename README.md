@@ -2,119 +2,159 @@
 
 # EasyVolume
 
-A per-app volume mixer and peak limiter for the macOS menu bar — no audio driver required.
+A volume slider and peak limiter for every app, right in the menu bar. No audio driver needed.
 
-macOS gives you one volume slider for the whole system. If a game is too loud, a browser tab blasts over your music, or someone in voice chat peaks your headphones, you have to dig through each app's own settings. EasyVolume puts a slider and an optional peak limiter for every app right in your menu bar, using Apple's built-in Core Audio process taps.
+macOS gives you one volume slider for the whole system. When a game is too loud, a browser tab drowns
+out your music or someone in voice chat peaks your headphones, you have to dig through each app's own
+settings. EasyVolume puts a slider and an optional peak limiter for every app that plays sound into
+the menu bar, using the Core Audio process taps built into macOS.
 
-![EasyVolume menu bar panel showing per-app volume sliders for Music, Steam, Discord and Safari, with the optional Discord voice channel section below](docs/images/1-panel.jpg)
+![EasyVolume's menu bar panel with volume sliders for Music, Steam, Discord and Safari, and the Discord voice channel below](docs/images/1-panel.jpg)
 
-## What it does
+## Features
 
-- **Per-app volume (0–200%):** Turn apps down, mute them, or boost quiet ones up to 200%. Apps left at 100% with no limiter are never touched.
-- **Per-app peak limiter:** Click the waveform button on any row to cap loud peaks (−40 to 0 dBFS). Quiet audio passes through unchanged; louder peaks are held at the ceiling, with the orange number showing how much the limiter is turning the app down right now.
-- **Grouped by app:** Helper processes (like Discord's renderer or Safari's WebKit processes) are grouped under their owning app, and right-clicking a slider lets you reset an app back to default.
-- **No driver, no cleanup:** Uses Core Audio process taps directly. Switching headphones or speakers rebuilds taps automatically, and if EasyVolume quits or crashes, every app returns to normal output immediately.
-- **Optional Discord voice channel view:** An advanced, opt-in feature (off by default) that shows who is in your current Discord voice channel, the volume you set for them in Discord, and who is speaking. Read-only — nothing in Discord is changed.
-- **English and German:** Follows your macOS language setting.
+- **Volume per app (0–200%)**: turn apps down, mute them, or boost quiet ones up to 200%. Apps left at
+  100% with no limiter are never touched.
+- **Peak limiter per app**: the waveform button on a row caps loud peaks (−40 to 0 dBFS). Quiet audio
+  passes unchanged; the orange number shows how much the limiter is turning the app down right now.
+- **Grouped by app**: helper processes (Discord's renderer, Safari's WebKit processes) are grouped
+  under their app. Right-click a row to reset its volume to 100% or reset everything.
+- **No driver, nothing to clean up**: switching headphones or speakers rebuilds the taps
+  automatically, and if EasyVolume quits or crashes, every app goes straight back to normal output.
+- **Discord voice channel (optional, off by default)**: shows who is in your current Discord voice
+  channel, the volume you set for them in Discord, and who is speaking. Read-only, nothing in Discord
+  changes.
 
-![Close-up of app rows in EasyVolume, with Steam's peak limiter set to -9.0 dB and showing live gain reduction in orange](docs/images/2-apps.jpg)
-*The per-app peak limiter on Steam, holding loud peaks at the chosen ceiling and showing live gain reduction in orange.*
+![App rows in EasyVolume with Steam's peak limiter set to −9 dB and live gain reduction in orange](docs/images/2-apps.jpg)
+*The peak limiter on Steam holds loud peaks at the ceiling and shows the gain reduction in orange.*
 
-![Close-up of the optional Discord voice channel section showing the connected 'Game night' channel and three members with their Discord volumes](docs/images/3-discord.jpg)
-*The optional, read-only Discord voice channel view (off by default; see [docs/DISCORD.md](docs/DISCORD.md) for setup).*
+![The Discord voice channel section, connected to "Game night" with three members and their Discord volumes](docs/images/3-discord.jpg)
+*The optional, read-only Discord voice channel view. Setup: [docs/DISCORD.md](docs/DISCORD.md).*
+
+![EasyVolume Settings with Launch at login, Updates and the Advanced section](docs/images/4-settings.jpg)
+*Settings: Launch at login, updates, and the Discord switch under Advanced.*
 
 ## Download & install
 
-1. Download `EasyVolume-1.0.0.zip` from the [latest release](https://github.com/S4kr0s/EasyVolume/releases/latest).
-2. Unzip it and move `EasyVolume.app` into `/Applications`.
-3. Open EasyVolume and click the sliders icon in the menu bar (double-clicking EasyVolume in Finder while it is running also toggles the panel).
+1. Download `EasyVolume-<version>.zip` from the [latest release](https://github.com/S4kr0s/EasyVolume/releases/latest).
+2. Unzip it, move **EasyVolume.app** to `/Applications` and open it. It is signed with an Apple
+   Developer ID and notarized, so macOS opens it without warnings.
+3. Click the sliders icon in the menu bar to open the mixer. Opening EasyVolume again from Finder or
+   Launchpad while it runs also opens the panel.
+4. **First launch:** none. The first time you change an app's volume or turn on a limiter, macOS asks
+   for **System Audio Recording**. Core Audio process taps need it so EasyVolume can change an app's
+   audio before it reaches your speakers. Nothing is recorded, saved or sent anywhere. Until you allow
+   it, EasyVolume leaves every app alone; if you denied it, the panel shows an **Open System Settings**
+   button.
 
-EasyVolume is signed with an Apple Developer ID and notarized, so it opens without Gatekeeper warnings. You can enable **Launch at login** in Settings.
+You can turn on **Launch at login** in Settings.
 
-### System Audio Recording permission
+### Requirements
 
-The first time you change an app's volume or turn on a limiter, macOS asks for **System Audio Recording** (audio capture) permission. That is the permission Core Audio process taps require so EasyVolume can adjust an app's audio before sending it to your speakers or headphones.
+- macOS 15 Sequoia or later, Apple Silicon
+- No virtual audio driver or kernel extension
+- English and German
 
-Nothing is recorded, saved to disk, or sent over the network. Until you allow it, EasyVolume leaves every app alone; if you denied it earlier, the mixer shows a button that opens the right page in System Settings.
+### Updates
 
-## Requirements
+EasyVolume updates itself with [Sparkle](https://sparkle-project.org). On the second launch it asks
+once whether to check for updates automatically. **Check for Updates…** and the switch for automatic
+checks are in the **Updates** section of Settings (the gear in the panel).
 
-- macOS 15 (Sequoia) or later
-- Apple Silicon Mac
-- No virtual audio driver or kernel extension needed
+## Privacy
 
-## Updates
+EasyVolume has no accounts, analytics or telemetry. Audio never leaves your Mac and is never written
+to disk.
 
-EasyVolume checks GitHub Releases for new versions via Sparkle and offers updates right inside the app. You can also check manually at any time via **Check for Updates…** in the app menu or Settings.
+It contacts only these servers:
 
-## Discord voice channel view (optional)
+| Server | When | Why |
+| --- | --- | --- |
+| `github.com` | Update check (can be turned off) | Reads `appcast.xml` from the latest release |
+| `release-assets.githubusercontent.com` | When you install an update | Downloads the update |
+| `discord.com` | Only with the Discord view turned on | Exchanges an OAuth token (`/api/oauth2/token`) |
+| `cdn.discordapp.com` | Only with the Discord view turned on | Loads avatars |
 
-The Discord section is an advanced, opt-in feature and is off by default. It connects to your local Discord client over IPC to read your current voice channel, exchanges an OAuth token with `discord.com` (`/api/oauth2/token`), and loads avatars from `cdn.discordapp.com`.
+The Discord view also talks to the Discord app on your Mac over its local IPC socket. Because
+EasyVolume is open source it can't ship a Discord client secret, so the view needs your own free
+Discord application; its secret and tokens are kept in the macOS Keychain. See
+[docs/DISCORD.md](docs/DISCORD.md) for setup and removal.
 
-Because EasyVolume is open source, it cannot ship a Discord client secret, so enabling this feature requires creating your own free Discord application (Client ID and Client Secret). Your secret and tokens are stored in the macOS Keychain. See [docs/DISCORD.md](docs/DISCORD.md) for step-by-step setup and removal instructions.
+Update checks send no system profile or identifier. Builds from source have no update feed and make
+no network connections unless you turn on the Discord view.
 
-## FAQ & troubleshooting
+## FAQ
 
-**Do apps at 100% get processed?**
-No. Any app left at 100% with its limiter turned off is never tapped or modified.
+### Are apps at 100% processed?
 
-**I denied System Audio Recording permission, and sliders don't change volume.**
-Open EasyVolume and click **Open System Settings** in the banner at the top of the panel, then allow EasyVolume under System Audio Recording. Apps keep playing normally until permission is granted.
+No. An app at 100% with its limiter off is never tapped or changed.
 
-**What happens if EasyVolume quits or crashes?**
-Process taps belong to the EasyVolume process. If it exits for any reason, macOS immediately restores every app to normal direct output.
+### I denied System Audio Recording and the sliders do nothing.
 
-**What happens when I switch headphones or speakers?**
-When your default output device changes, EasyVolume automatically rebuilds its active taps on the new device.
+Click **Open System Settings** in the banner at the top of the panel and allow EasyVolume under
+System Audio Recording. Apps keep playing normally until you do.
 
-**Why do two people talking at the same time in Discord show the same meter level?**
-Discord sends everyone in a voice channel to macOS as one mixed audio stream, so EasyVolume cannot measure individuals separately. Each speaking person's meter shows Discord's overall level while they talk.
+### What happens if EasyVolume quits or crashes?
 
-## Building from source
+The taps belong to the EasyVolume process. When it exits for any reason, macOS sends every app's
+audio straight to the output again.
 
-Requires macOS 15+ on Apple Silicon and Xcode (Swift 6 toolchain).
+### What happens when I switch headphones or speakers?
+
+EasyVolume rebuilds its taps on the new default output device.
+
+### Why do two people talking at once in Discord show the same level?
+
+Discord hands everyone in a voice channel to macOS as one mixed stream, so EasyVolume can't measure
+people separately. Each speaking person's meter shows Discord's overall level.
+
+## Build from source
+
+You need Xcode 26 or later (Swift 6).
 
 ```sh
-./build.sh                 # builds build/EasyVolume.app (signed with your Apple Development identity)
+./build.sh                     # builds build/EasyVolume.app
 open build/EasyVolume.app
+swift test                     # unit tests
+./build.sh --release           # Developer ID build: notarized zip and appcast.xml
+./build.sh --release --local   # the same without notarization, for testing on this Mac
 ```
 
-Run the test suite with:
+`./build.sh` signs with your Apple Development identity when there is one. That matters because macOS
+ties the System Audio Recording permission to the signature, and ad-hoc builds ask again after every
+rebuild. Releases are described in [docs/RELEASING.md](docs/RELEASING.md).
 
-```sh
-swift test
-```
-
-Signing with a stable identity matters because macOS ties the System Audio Recording permission to the app's signature — ad-hoc builds re-prompt after every rebuild. For release builds (`./build.sh --release`), see [docs/RELEASING.md](docs/RELEASING.md).
-
-### How it works
-
-For each app that is not at default settings, EasyVolume creates a private Core Audio process tap that mutes the app's direct output, routes its audio through EasyVolume's volume and peak-limiter DSP, and plays the result on the current default output device.
-
-For debugging, launch with `VM_DEBUG=1` to log discovered apps and per-tap levels every second:
+For debugging, `VM_DEBUG=1` logs the apps found and every tap's level once a second:
 
 ```sh
 open -n --env VM_DEBUG=1 --stdout /tmp/vm.log build/EasyVolume.app
 ```
 
-## Privacy
+How it works: for each app that isn't at its defaults, EasyVolume creates a private Core Audio process
+tap that mutes the app's own output, runs its audio through EasyVolume's volume and limiter, and plays
+the result on the current default output device.
 
-No telemetry, no accounts, and no analytics. Audio never leaves your Mac and is never written to disk.
+## Contributing
 
-Without the Discord feature enabled, EasyVolume makes no network requests besides checking GitHub Releases for updates (`github.com` and `release-assets.githubusercontent.com`, without system profiling). If you opt into the Discord voice channel view, it also contacts `discord.com` (`/api/oauth2/token`) and `cdn.discordapp.com` (avatars).
+Bug reports, ideas and pull requests are welcome. Open an
+[issue](https://github.com/S4kr0s/EasyVolume/issues) or read [CONTRIBUTING.md](CONTRIBUTING.md) first.
+For security issues see [SECURITY.md](SECURITY.md).
+An app that EasyVolume doesn't catch, or groups wrongly? An issue with its name helps.
 
-## Credits, support & license
+## Credits & license
 
-Made by Sakros — [sakros.de](https://sakros.de).
-
-Built with [Sparkle](https://github.com/sparkle-project/Sparkle) and [EasyKit](https://github.com/S4kr0s/EasyKit). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party licenses.
+Made by **Sakros** ([sakros.de](https://sakros.de)).
+Built with [EasyKit](https://github.com/S4kr0s/EasyKit) and [Sparkle](https://sparkle-project.org); see
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 <!-- Support: add GitHub Sponsors and Ko-fi links here once they exist. -->
 
-Licensed under the **GNU General Public License v3.0** — see [LICENSE](LICENSE).
+Licensed under the [GNU General Public License v3.0](LICENSE).
 
-*Discord is a trademark of Discord Inc. EasyVolume is not affiliated with, endorsed by, or sponsored by Discord Inc.*
+*Discord is a trademark of Discord Inc. EasyVolume is not affiliated with, endorsed by or sponsored by
+Discord Inc.*
 
 ---
 
-Part of the **Easy apps** by Sakros: [EasyMove](https://github.com/S4kr0s/EasyMove) · [EasyVolume](https://github.com/S4kr0s/EasyVolume) · [EasyDisplaySwitcher](https://github.com/S4kr0s/EasyDisplaySwitcher) · [EasyVirtualAudio](https://github.com/S4kr0s/EasyVirtualAudio) · [EasyMacDSP](https://github.com/S4kr0s/EasyMacDSP) · [EasyUnquarantine](https://github.com/S4kr0s/EasyUnquarantine) · [EasyLauncher](https://github.com/S4kr0s/EasyLauncher) · [EasyKit](https://github.com/S4kr0s/EasyKit)
+Part of the **Easy apps** by Sakros:
+[EasyMove](https://github.com/S4kr0s/EasyMove) · [EasyVolume](https://github.com/S4kr0s/EasyVolume) · [EasyDisplaySwitcher](https://github.com/S4kr0s/EasyDisplaySwitcher) · [EasyVirtualAudio](https://github.com/S4kr0s/EasyVirtualAudio) · [EasyMacDSP](https://github.com/S4kr0s/EasyMacDSP) · [EasyUnquarantine](https://github.com/S4kr0s/EasyUnquarantine) · [EasyLauncher](https://github.com/S4kr0s/EasyLauncher) · [EasyKit](https://github.com/S4kr0s/EasyKit)
