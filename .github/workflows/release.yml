@@ -1,0 +1,70 @@
+# Pushing a tag vX.Y.Z (matching VERSION) builds, signs, notarizes and publishes the GitHub
+# Release with EasyVolume-X.Y.Z.zip and appcast.xml. It becomes "latest", which is where the
+# app's SUFeedURL points. Secrets live in the protected `release` environment: docs/RELEASING.md.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    # macos-26: EasyKit's Liquid Glass surfaces (glassEffect) only compile against the macOS 26 SDK;
+    # a macOS 15 SDK build would ship without them. The app itself still runs on macOS 15.
+    runs-on: macos-26
+    environment: release
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # full history: the build number is the commit count
+      - name: Tag matches VERSION
+        run: |
+          version=$(tr -d '[:space:]' < VERSION)
+          [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "tag $GITHUB_REF_NAME doesn't match VERSION $version"; exit 1; }
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Access to the private EasyKit package
+        env:
+          EASYKIT_TOKEN: ${{ secrets.EASYKIT_TOKEN }}
+        run: |
+          if [ -n "$EASYKIT_TOKEN" ]; then
+            git config --global url."https://x-access-token:${EASYKIT_TOKEN}@github.com/S4kr0s/EasyKit".insteadOf "https://github.com/S4kr0s/EasyKit"
+          fi
+      - name: Test
+        run: swift test
+      - name: Build, sign, notarize
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          SIGN_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+          SPARKLE_PUBLIC_KEY: ${{ vars.SPARKLE_PUBLIC_KEY }}
+        run: Scripts/release-ci.sh
+      # gh is preinstalled on the runner, so no third-party action gets the contents: write token.
+      - name: Publish the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The section whose header names exactly this version ("## 1.0.0" or "## [1.0.0] - date").
+          notes=$(awk -v v="$VERSION" '/^## / {h=$2; gsub(/^\[|\]$/, "", h); on=(h==v); next} on' CHANGELOG.md)
+          gh release create "$GITHUB_REF_NAME" --latest --verify-tag --title "EasyVolume $VERSION" --notes "$notes" \
+            "build/release/EasyVolume-$VERSION.zip" build/release/appcast.xml
+      # release-ci.sh removes these itself (EXIT trap); this also covers a job cancelled mid-step.
+      - name: Remove the signing keychain and key files
+        if: always()
+        run: |
+          for dir in "$RUNNER_TEMP"/easyvolume-release.*; do
+            [ -d "$dir" ] || continue
+            security delete-keychain "$dir/release.keychain-db" 2>/dev/null || true
+            rm -rf "$dir"
+          done

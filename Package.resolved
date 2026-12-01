@@ -1,0 +1,24 @@
+{
+  "originHash" : "7aeff2b04e37787a406ed9223ac513ec9f76c9fc38dc5b7351d5a0f16b25c38f",
+  "pins" : [
+    {
+      "identity" : "easykit",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/S4kr0s/EasyKit.git",
+      "state" : {
+        "revision" : "be0cae20ed3deaa9edaa73d839f836511f15f373",
+        "version" : "1.0.0"
+      }
+    },
+    {
+      "identity" : "sparkle",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/sparkle-project/Sparkle",
+      "state" : {
+        "revision" : "ab7d71291238df6e0492143b120c9b696a35f603",
+        "version" : "2.10.1"
+      }
+    }
+  ],
+  "version" : 3
+}

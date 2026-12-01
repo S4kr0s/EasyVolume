@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  EasyVolume's hardened-runtime entitlements: none on purpose. build.sh signs with this file and
+  fails if the signed app carries anything else.
+  Core Audio process taps are covered by the System Audio Recording permission (TCC
+  kTCCServiceAudioCapture, asked for with NSAudioCaptureUsageDescription in Info.plist), not by a
+  hardened-runtime exception: com.apple.security.device.audio-input is for microphone input, which
+  EasyVolume never uses. The app is not sandboxed. If Philipp's grant click on a Developer ID build
+  ever shows a tap failing under the hardened runtime, the missing entitlement goes here.
+-->
+<plist version="1.0">
+<dict/>
+</plist>

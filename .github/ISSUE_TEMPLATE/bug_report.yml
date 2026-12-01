@@ -1,0 +1,37 @@
+name: Bug report
+description: Something in EasyVolume doesn't work as it should.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: input
+    id: app-version
+    attributes:
+      label: EasyVolume version
+      description: Settings → About, or Finder → Get Info on EasyVolume.app.
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version
+      placeholder: e.g. macOS 26.1
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Mac model
+      placeholder: e.g. MacBook Air M2
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output device and affected apps
+      description: The output device in use (built-in speakers, AirPods, HDMI display, USB interface …) and which apps were affected.
