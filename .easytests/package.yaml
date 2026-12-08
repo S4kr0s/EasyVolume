@@ -1,0 +1,13 @@
+# trigger off until the Mac mini is free for triggered runs (decision 2 in the status report)
+# green on mac-mini-von-philipp, run #330: 186 of 186 tests
+id: easyvolume.package
+name: macOS package tests
+kind: unit
+targets: [mac]
+# headless, not the audit's `ui`: the tests open no window (only DiagnosticsTests names NSApplication.ActivationPolicy); the Mac mini's single ui slot is held by other work
+slots: headless
+setup: []
+runner: {adapter: generic, cwd: ., command: swift test --disable-swift-testing --parallel --num-workers 1 --xunit-output easytests.xml, junit: easytests.xml}
+shard: none
+budget: {tests: 50m, test: 60s}
+deadline: 60m
