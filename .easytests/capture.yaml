@@ -1,0 +1,11 @@
+# trigger off until green: not run, manual suite needing a disposable account, two apps playing tones and a signed build (test rework, Dec 2026)
+id: easyvolume.capture
+name: Signed audio capture and revocation
+kind: manual
+targets: [mac]
+setup: []
+manual:
+  - key: capture
+    instruction: On a disposable Mac account play different tones in two apps. Change the level of one, revoke capture permission, then restore it.
+    expect: Only the chosen app changes level. Revocation releases the tap and regular playback recovers.
+budget: {tests: 20m}
