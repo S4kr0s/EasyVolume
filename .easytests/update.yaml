@@ -1,0 +1,11 @@
+# trigger off until green: not run, needs a logged-in worker with SIGN_IDENTITY and a signed app at SIGNED_SOURCE_APP (test rework, Dec 2026)
+id: easyvolume.update
+name: Signed update on a disposable account
+kind: e2e
+targets: [mac]
+slots: ui
+env: {SIGN_IDENTITY: '${SIGN_IDENTITY}', SIGNED_SOURCE_APP: '${SIGNED_SOURCE_APP}'}
+setup: [test -d "$SIGNED_SOURCE_APP", swift build]
+runner: {adapter: generic, cwd: ., command: Scripts/check-update.sh --identity "$SIGN_IDENTITY" "$SIGNED_SOURCE_APP"}
+shard: none
+budget: {tests: 45m}
