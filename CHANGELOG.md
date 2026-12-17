@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.0
+
+- Run mixer DSP directly on the HAL thread, bound IPC reads, coalesce settings writes, and streamline the codebase.
+- Updated `EasyKit` to 1.0.1 for lower idle CPU, smaller memory footprint, and deferred updater startup.
+
 ## 1.0.0
 
 First public release.

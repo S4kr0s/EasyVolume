@@ -6,8 +6,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/S4kr0s/EasyKit.git",
       "state" : {
-        "revision" : "be0cae20ed3deaa9edaa73d839f836511f15f373",
-        "version" : "1.0.0"
+        "revision" : "8732c228a26535c751f9a5b525c88f316e6ec5d7",
+        "version" : "1.0.1"
       }
     },
     {
