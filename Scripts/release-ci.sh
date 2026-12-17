@@ -1,11 +1,5 @@
 #!/bin/zsh
-# CI half of a release (used by .github/workflows/release.yml): puts the Developer ID certificate
-# and the notarization key into a throwaway keychain and files, runs ./build.sh --release,
-# and removes them again. Locally, run ./build.sh --release with a notarytool profile instead.
-#
-# Needs: APPLE_CERTIFICATE (base64), APPLE_CERTIFICATE_PASSWORD, APPLE_API_KEY, APPLE_API_ISSUER,
-# APPLE_API_KEY_P8 (the .p8 text), SPARKLE_PRIVATE_KEY, and SPARKLE_PUBLIC_KEY or the committed key file.
-# GITHUB_REF_NAME must be vVERSION. SECURITY replaces the security tool (tests).
+# CI release wrapper: sets up a throwaway keychain + API key, runs ./build.sh --release, cleans up.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 SECURITY=${SECURITY:-security}
@@ -19,13 +13,9 @@ done
 version=$(tr -d '[:space:]' < VERSION)
 [[ ${GITHUB_REF_NAME:-} == "v$version" ]] || { print -u2 "release-ci.sh: tag ${GITHUB_REF_NAME:-(none)} doesn't match VERSION $version"; exit 1; }
 
-WORK=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/easyvolume-release.XXXXXX")   # name known to the workflow's always() cleanup
-KEYCHAIN="$WORK/release.keychain-db"
-KEYCHAIN_PASSWORD=$(uuidgen)
-cleanup() {
-    "$SECURITY" delete-keychain "$KEYCHAIN" 2>/dev/null || true
-    rm -rf "$WORK"
-}
+WORK=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/easyvolume-release.XXXXXX")
+KEYCHAIN="$WORK/release.keychain-db" KEYCHAIN_PASSWORD=$(uuidgen)
+cleanup() { "$SECURITY" delete-keychain "$KEYCHAIN" 2>/dev/null || true; rm -rf "$WORK"; }
 trap cleanup EXIT
 
 print -r -- "$APPLE_CERTIFICATE" | base64 --decode > "$WORK/devid.p12"
@@ -41,7 +31,6 @@ export APPLE_API_KEY_PATH="$WORK/AuthKey.p8"
 unset NOTARY_PROFILE
 
 ./build.sh --release
-
 for asset in "build/release/EasyVolume-$version.zip" build/release/appcast.xml; do
     [[ -s $asset ]] || { print -u2 "release-ci.sh: build.sh left no $asset"; exit 1; }
 done
