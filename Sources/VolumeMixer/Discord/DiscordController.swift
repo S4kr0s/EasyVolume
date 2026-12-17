@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import Observation
 import Security
 
@@ -20,12 +20,8 @@ struct DiscordUser: Identifiable, Equatable {
 @Observable
 final class DiscordController {
     enum State: Equatable {
-        case notConfigured
-        case disconnected
-        case discordNotRunning
-        case connecting
-        case waitingForApproval
-        case connected
+        case notConfigured, disconnected, discordNotRunning
+        case connecting, waitingForApproval, connected
         case failed(String)
     }
 
@@ -37,11 +33,9 @@ final class DiscordController {
     private(set) var users: [DiscordUser] = []
 
     var clientID: String {
-        didSet { defaults.set(clientID, forKey: "discordClientID") }
+        didSet { if clientID != oldValue { defaults.set(clientID, forKey: "discordClientID") } }
     }
-    var autoConnect: Bool {
-        didSet { defaults.set(autoConnect, forKey: "discordAutoConnect") }
-    }
+    private let autoConnect: Bool
 
     @ObservationIgnored private let mixer: MixerModel
     @ObservationIgnored private let defaults: UserDefaults
@@ -50,6 +44,10 @@ final class DiscordController {
     @ObservationIgnored private var selfUserID: String?
     @ObservationIgnored private var channelID: String?
     @ObservationIgnored private var reconnectTimer: Timer?
+    @ObservationIgnored private var launchObserver: NSObjectProtocol?
+    // A standalone controller serves a visible channel. DiscordFeature binds this
+    // to the actual panel as soon as the controller is created.
+    @ObservationIgnored private var panelShown = true
     /// The current connection was started automatically (launch or the reconnect timer), not by Connect.
     @ObservationIgnored private var quietConnect = false
     /// The current background Keychain re-read; dropping the connection stops it before its next read.
@@ -75,25 +73,68 @@ final class DiscordController {
         clientID = defaults.string(forKey: "discordClientID") ?? ""
         autoConnect = defaults.object(forKey: "discordAutoConnect") as? Bool ?? true
         // Per-user data from earlier versions that changed volumes inside Discord.
-        defaults.removeObject(forKey: "discordUsers")
+        if defaults.object(forKey: "discordUsers") != nil { defaults.removeObject(forKey: "discordUsers") }
         if !isConfigured { state = .notConfigured }
 
-        // Reconnect quietly when Discord (re)starts.
-        reconnectTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
+        // Park the timer until the panel needs a retry and Discord is running.
+        let timer = Timer(fire: .distantFuture, interval: 10, repeats: true) { [weak self] timer in
             MainActor.assumeIsolated {
-                guard let self, self.autoConnect, self.isConfigured, self.ipc == nil, self.hasToken else { return }
-                if self.state == .discordNotRunning || (self.state == .disconnected && !self.userDisconnected) {
-                    self.connect(quietly: true)
-                }
+                guard let self else { timer.invalidate(); return }
+                self.reconnectIfNeeded()
             }
         }
-        if autoConnect && isConfigured && hasToken { connect(quietly: true) }
+        reconnectTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+        launchObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            MainActor.assumeIsolated {
+                let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                if app?.bundleIdentifier == Self.discordBundleID { self?.reconnectIfNeeded() }
+            }
+        }
+        reconnectIfNeeded()
     }
 
-    /// Stops everything for good (Discord switched off in Settings, or quitting).
+    deinit {
+        reconnectTimer?.invalidate()
+        if let launchObserver { NSWorkspace.shared.notificationCenter.removeObserver(launchObserver) }
+        ipc?.disconnect()
+    }
+
+    private var needsReconnect: Bool {
+        reconnectTimer != nil && autoConnect && !userDisconnected && ipc == nil &&
+            (state == .disconnected || state == .discordNotRunning) && isConfigured && hasToken
+    }
+
+    private func reconnectIfNeeded() {
+        guard needsReconnect else { return }
+        if NSRunningApplication.runningApplications(withBundleIdentifier: Self.discordBundleID).isEmpty {
+            state = .discordNotRunning
+            reconnectTimer?.fireDate = .distantFuture
+        } else {
+            connect(quietly: true)
+        }
+    }
+
+    private func scheduleRetry() {
+        let retry = panelShown && needsReconnect &&
+            !NSRunningApplication.runningApplications(withBundleIdentifier: Self.discordBundleID).isEmpty
+        reconnectTimer?.fireDate = retry ? Date(timeIntervalSinceNow: 10) : .distantFuture
+    }
+
+    func setPanelShown(_ shown: Bool) {
+        panelShown = shown
+        mixer.setMonitored(shown && channelID != nil, for: Self.discordBundleID)
+        if shown { reconnectIfNeeded() }
+        scheduleRetry()
+    }
+
     func shutdown() {
         reconnectTimer?.invalidate()
         reconnectTimer = nil
+        if let launchObserver { NSWorkspace.shared.notificationCenter.removeObserver(launchObserver) }
+        launchObserver = nil
         disconnect()
     }
 
@@ -104,7 +145,7 @@ final class DiscordController {
     private var hasToken: Bool { store.get("refreshToken") != nil }
     /// Anything Forget can remove, even an item the Keychain won't let the app read.
     var hasStoredCredentials: Bool {
-        !clientID.isEmpty || ["clientSecret", "accessToken", "refreshToken"].contains { store.read($0) != .missing }
+        !clientID.isEmpty || CredentialMigration.keys.contains { store.read($0) != .missing }
     }
 
     /// False when nothing changed: the Keychain refused the new secret or the old tokens, or a new
@@ -174,6 +215,7 @@ final class DiscordController {
         guard isConfigured else { state = .notConfigured; return }
         disconnect()
         userDisconnected = false
+        defer { scheduleRetry() }
         quietConnect = quietly
         state = .connecting
 
@@ -205,12 +247,9 @@ final class DiscordController {
     /// connection change nothing afterwards.
     private func connectionClosed(_ reason: String) {
         let wasConnected = state == .connected
-        generation += 1
-        for request in requests.values { request.cancel() }
-        requests.removeAll()
-        ipc = nil
-        clearChannel()
+        disconnect()
         state = wasConnected ? .disconnected : .failed(reason)
+        scheduleRetry()
     }
 
     func connectionClosedForTesting(_ reason: String) { connectionClosed(reason) }
@@ -222,6 +261,7 @@ final class DiscordController {
     }
 
     func disconnect() {
+        reconnectTimer?.fireDate = .distantFuture
         generation += 1
         reloadWanted?.set(false)
         reloadWanted = nil
@@ -378,7 +418,8 @@ final class DiscordController {
         form["client_secret"] = secret
         form["redirect_uri"] = Self.redirectURI
 
-        var request = URLRequest(url: URL(string: "https://discord.com/api/oauth2/token")!)
+        guard let url = URL(string: "https://discord.com/api/oauth2/token") else { throw URLError(.badURL) }
+        var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         var allowed = CharacterSet.alphanumerics
@@ -462,7 +503,7 @@ final class DiscordController {
         for state in data["voice_states"] as? [DiscordIPC.JSON] ?? [] {
             upsert(voiceState: state)
         }
-        mixer.setMonitored(channelID != nil, for: Self.discordBundleID)
+        mixer.setMonitored(panelShown && channelID != nil, for: Self.discordBundleID)
     }
 
     private func clearChannel() {
@@ -482,9 +523,9 @@ final class DiscordController {
             URL(string: "https://cdn.discordapp.com/avatars/\(id)/\($0).png?size=64")
         }
         let volume = (data["volume"] as? NSNumber)?.doubleValue ?? 100
-        let entry = DiscordUser(id: id, name: name, avatarURL: avatarURL, volume: volume,
-                                speaking: users.first { $0.id == id }?.speaking ?? false)
+        var entry = DiscordUser(id: id, name: name, avatarURL: avatarURL, volume: volume)
         if let i = users.firstIndex(where: { $0.id == id }) {
+            entry.speaking = users[i].speaking
             users[i] = entry
         } else {
             users.append(entry)
@@ -498,6 +539,11 @@ final class DiscordController {
 /// A read that tells a missing item from one the Keychain wouldn't hand out (access denied, locked).
 enum CredentialRead: Equatable {
     case value(String), missing, failed
+
+    var string: String? {
+        if case .value(let value) = self { return value }
+        return nil
+    }
 }
 
 protocol CredentialStore {
@@ -519,16 +565,10 @@ extension CredentialStore {
 /// Reads `keys` from `store` on a background queue; a key not read because `wanted` turned false is nil.
 func readInBackground(_ store: CredentialStore, _ keys: [String],
                       while wanted: @escaping @Sendable () -> Bool) async -> [CredentialRead?] {
-    // The store is only read on that queue; the main thread's writes meanwhile are serialized by
-    // the Keychain.
     nonisolated(unsafe) let store = store
-    return await withCheckedContinuation { (done: CheckedContinuation<[CredentialRead?], Never>) in
-        DispatchQueue.global(qos: .userInitiated).async {
-            var reads: [CredentialRead?] = []
-            for key in keys { reads.append(wanted() ? store.read(key) : nil) }
-            done.resume(returning: reads)
-        }
-    }
+    return await Task.detached(priority: .userInitiated) {
+        keys.map { wanted() ? store.read($0) : nil }
+    }.value
 }
 
 enum CredentialMigration {
@@ -537,15 +577,11 @@ enum CredentialMigration {
     /// The old app's items deleted through a `FallbackStore`; they stay hidden on later launches.
     static let hiddenKey = "discordCredentialsHidden"
 
-    /// Copies the old app's items into the new store where the new one has none, once: after that,
-    /// `doneKey` in `defaults` stops it, so credentials removed with Forget stay gone. The old items
-    /// are never deleted (the old app may still be installed). If a copy fails, the copy is tried
-    /// again on the next launch, and until then a `FallbackStore` reads the old items behind the new
-    /// ones. Deleting through it deletes EasyVolume's item and hides the old one for good (also from
-    /// later copies); once every key is deleted (Forget), the migration counts as done.
+    /// Copy missing items once. Failed copies remain readable until retry.
+    /// Forget hides legacy items permanently without modifying the old app's Keychain.
     static func migrate(from legacy: CredentialStore, to current: CredentialStore,
                         defaults: UserDefaults? = nil) -> CredentialStore {
-        migrate(from: legacy, to: current, defaults: defaults, while: { true })!
+        migrate(from: legacy, to: current, defaults: defaults, while: { true }) ?? current
     }
 
     /// Stops before the next Keychain read once `wanted` is false (Discord switched off meanwhile)
@@ -559,14 +595,12 @@ enum CredentialMigration {
         if defaults?.bool(forKey: doneKey) == true { return current }
         let hidden = Set(defaults?.stringArray(forKey: hiddenKey) ?? [])
         var complete = true, copies: [String: String] = [:], unreadable: Set<String> = []
-        // With a secret of its own, EasyVolume's setup may be for another Discord application than the
-        // old app's: its tokens are never mixed in. A secret equal to the old app's is a copy from an
-        // earlier, unfinished migration, so the rest still comes over.
+        // Never mix applications' tokens. Equal secrets allow a partial migration to resume.
         var ownSetup: Bool
         switch current.read("clientSecret") {
         case .missing: ownSetup = false
         case .failed: ownSetup = true
-        case .value where keys.allSatisfy({ if case .value = current.read($0) { return true } else { return false } }):
+        case .value where keys.allSatisfy({ current.get($0) != nil }):
             ownSetup = true   // nothing missing: the old items are never read
         case .value(let secret):
             guard wanted() else { return nil }
@@ -576,9 +610,7 @@ enum CredentialMigration {
             case .failed: ownSetup = true; complete = false   // can't tell yet: ask again next launch
             }
         }
-        // A Client ID here that differs from Volume Mixer's is not another application's sign: the
-        // previous EasyVolume build kept its Client ID here and its items under the old service.
-        // This build never saves a new Client ID without saving its own secret first.
+        // Earlier EasyVolume builds used the old Keychain service with their own client ID.
         for key in keys where !hidden.contains(key) {
             guard wanted() else { return nil }
             switch current.read(key) {
@@ -600,9 +632,13 @@ enum CredentialMigration {
             return FallbackStore(current: current, legacyValues: copies, defaults: defaults, hidden: hidden,
                                  unreadable: unreadable, legacy: legacy)
         }
+        finish(defaults)
+        return current
+    }
+
+    static func finish(_ defaults: UserDefaults?) {
         defaults?.set(true, forKey: doneKey)
         defaults?.removeObject(forKey: hiddenKey)
-        return current
     }
 }
 
@@ -626,10 +662,7 @@ final class PreloadedStore: CredentialStore {
 
     func read(_ key: String) -> CredentialRead { values[key] ?? store.read(key) }
 
-    /// Items deleted or changed in Keychain Access since launch: read again in the background, so a
-    /// Keychain access prompt never blocks the main thread.
-    /// A read that fails (the Keychain locked, a prompt dismissed) keeps the earlier answer: only a
-    /// value or a missing item replaces it.
+    /// Honor external edits. Failed reads and stale reloads leave the cache untouched.
     @MainActor func reload(_ keys: [String], while wanted: @escaping @Sendable () -> Bool) async {
         reloads += 1
         let reload = reloads
@@ -644,10 +677,7 @@ final class PreloadedStore: CredentialStore {
     /// For tests: whether this is `other`, read ahead.
     func wraps(_ other: CredentialStore) -> Bool { store as AnyObject === other as AnyObject }
 
-    func get(_ key: String) -> String? {
-        if case .value(let value) = read(key) { return value }
-        return nil
-    }
+    func get(_ key: String) -> String? { read(key).string }
 
     func set(_ value: String, for key: String) -> Bool {
         guard store.set(value, for: key) else { return false }
@@ -705,7 +735,7 @@ final class FallbackStore: CredentialStore {
         let reload = reloads
         await current.reload(keys, while: wanted)
         guard let legacy, reload == reloads else { return }
-        let held = keys.filter { legacyValues[$0] != nil }
+        let held = keys.filter { !deleted.contains($0) && legacyValues[$0] != nil }
         let fresh = await readInBackground(legacy, held, while: wanted)
         guard reload == reloads else { return }
         for (key, value) in zip(held, fresh) {
@@ -719,10 +749,10 @@ final class FallbackStore: CredentialStore {
 
     func delete(_ key: String) -> Bool {
         guard current.delete(key) else { return false }   // still there: the old item stays visible too
+        legacyValues[key] = nil
         deleted.insert(key)
         if deleted.isSuperset(of: CredentialMigration.keys) {
-            defaults?.set(true, forKey: CredentialMigration.doneKey)
-            defaults?.removeObject(forKey: CredentialMigration.hiddenKey)
+            CredentialMigration.finish(defaults)
         } else {
             defaults?.set(deleted.sorted(), forKey: CredentialMigration.hiddenKey)
         }
@@ -746,26 +776,16 @@ struct KeychainStore: CredentialStore {
     let service: String
     var calls = KeychainCalls.system
 
-    func get(_ key: String) -> String? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: key,
-            kSecReturnData as String: true,
-        ]
-        var result: AnyObject?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
-              let data = result as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
+    private func query(_ key: String) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: service, kSecAttrAccount as String: key]
     }
 
+    func get(_ key: String) -> String? { read(key).string }
+
     func read(_ key: String) -> CredentialRead {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: key,
-            kSecReturnData as String: true,
-        ]
+        var query = query(key)
+        query[kSecReturnData as String] = true
         var result: AnyObject?
         switch SecItemCopyMatching(query as CFDictionary, &result) {
         case errSecSuccess:
@@ -779,11 +799,7 @@ struct KeychainStore: CredentialStore {
     @discardableResult
     func set(_ value: String, for key: String) -> Bool {
         // Replace in place, so a refused write leaves the old item instead of deleting it first.
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: key,
-        ]
+        let query = query(key)
         let data = Data(value.utf8)
         switch calls.update(query as CFDictionary, [kSecValueData as String: data] as CFDictionary) {
         case errSecSuccess: return true
@@ -796,11 +812,7 @@ struct KeychainStore: CredentialStore {
     }
 
     func delete(_ key: String) -> Bool {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: key,
-        ]
+        let query = query(key)
         let status = calls.delete(query as CFDictionary)
         return status == errSecSuccess || status == errSecItemNotFound
     }

@@ -30,29 +30,12 @@ extension AudioObjectID {
         let status = withUnsafeMutablePointer(to: &result) {
             AudioObjectGetPropertyData(self, &addr, 0, nil, &size, $0)
         }
-        return status == noErr ? result : value
-    }
-
-    func readArray<T>(_ selector: AudioObjectPropertySelector,
-                      scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
-                      of: T.Type) -> [T] {
-        var addr = address(selector, scope: scope)
-        var size: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(self, &addr, 0, nil, &size) == noErr, size > 0 else { return [] }
-        let count = Int(size) / MemoryLayout<T>.stride
-        let buffer = UnsafeMutablePointer<T>.allocate(capacity: count)
-        defer { buffer.deallocate() }
-        guard AudioObjectGetPropertyData(self, &addr, 0, nil, &size, buffer) == noErr else { return [] }
-        return Array(UnsafeBufferPointer(start: buffer, count: Int(size) / MemoryLayout<T>.stride))
+        return status == noErr && size == MemoryLayout<T>.size ? result : value
     }
 
     func readString(_ selector: AudioObjectPropertySelector) -> String? {
-        var addr = address(selector)
-        var size = UInt32(MemoryLayout<CFString?>.size)
-        var value: Unmanaged<CFString>?
-        let status = AudioObjectGetPropertyData(self, &addr, 0, nil, &size, &value)
-        guard status == noErr, let value else { return nil }
-        return value.takeRetainedValue() as String
+        let value: Unmanaged<CFString>? = read(selector, default: nil)
+        return value?.takeRetainedValue() as String?
     }
 
     static func defaultOutputDevice() -> AudioObjectID {
@@ -60,7 +43,17 @@ extension AudioObjectID {
     }
 
     static func processObjects() -> [AudioObjectID] {
-        AudioObjectID.system.readArray(kAudioHardwarePropertyProcessObjectList, of: AudioObjectID.self)
+        var addr = address(kAudioHardwarePropertyProcessObjectList)
+        var size: UInt32 = 0
+        let stride = MemoryLayout<AudioObjectID>.stride
+        guard AudioObjectGetPropertyDataSize(system, &addr, 0, nil, &size) == noErr,
+              size > 0, size <= 1 << 20, Int(size).isMultiple(of: stride) else { return [] }
+        return Array(unsafeUninitializedCapacity: Int(size) / stride) { buffer, count in
+            guard let base = buffer.baseAddress,
+                  AudioObjectGetPropertyData(system, &addr, 0, nil, &size, base) == noErr,
+                  Int(size) <= buffer.count * stride, Int(size).isMultiple(of: stride) else { return }
+            count = Int(size) / stride
+        }
     }
 }
 

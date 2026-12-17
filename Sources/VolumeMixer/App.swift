@@ -9,7 +9,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     static func main() {
         let app = NSApplication.shared
         do {
-            if let domains = PreferenceMigration.domains(forBundleID: Bundle.main.bundleIdentifier) {
+            if !UserDefaults.standard.bool(forKey: "EasyKit.migrated"),
+               let domains = PreferenceMigration.domains(forBundleID: Bundle.main.bundleIdentifier) {
                 try LegacyMigration.run(oldDomain: domains.old, newDomain: domains.new)
             }
         } catch {
@@ -21,9 +22,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     // Apply saved volumes at launch, independently of the panel's lifetime.
-    private let mixer = MixerModel()
+    private lazy var mixer = MixerModel()
     // Sparkle's updater, once per launch. Inactive (menu item disabled) in builds without SUPublicEDKey.
-    private let updater = AppUpdater()
+    private lazy var updater = AppUpdater()
     // Only reached while Discord is switched on, so the Keychain is never touched otherwise.
     private lazy var discord = DiscordFeature(prepare: { wanted in
         CredentialMigration.migrate(from: KeychainStore(service: KeychainStore.legacy),
@@ -40,12 +41,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
-        installEditingCommands()
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         self.item = item
         let button = item.button
         button?.image = NSImage(systemSymbolName: "slider.vertical.3", accessibilityDescription: "EasyVolume")
-        _ = discord
+        DispatchQueue.main.async { [weak self] in self?.finishLaunch() }
+    }
+
+    private func finishLaunch() {
+        guard let item else { return }
+        installEditingCommands()
+        let button = item.button
         button?.target = self
         button?.action = #selector(togglePanel)
         let settings: () -> Void = { [weak self] in self?.openSettings() }
@@ -56,7 +62,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 .environment(\.locale, MetricFormat.appLocale)
         }
         controller.onSettings = settings
-        controller.onClose = { [mixer] in mixer.setMetering(false) }
+        controller.onClose = { [mixer, discord] in
+            discord.setPanelShown(false)
+            mixer.setMetering(false)
+        }
         panel = controller
     }
 
@@ -93,7 +102,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func togglePanel(_ button: NSStatusBarButton) {
         advanced = NSEvent.modifierFlags.contains(.option)
         panel?.toggle(relativeTo: button)
-        if panel?.isShown == true { mixer.setMetering(true) }
+        if panel?.isShown == true {
+            mixer.setMetering(true)
+            discord.setPanelShown(true)
+        }
     }
 
     private func openSettings() {
@@ -107,13 +119,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             window.center()
             settingsWindow = window
         }
-        if let settingsWindow { menuBar.show(settingsWindow) }
+        if let settingsWindow { menuBar.show(settingsWindow) { [weak self] in self?.settingsWindow = nil } }
         NSApp.activate(ignoringOtherApps: true)
         settingsWindow?.makeKeyAndOrderFront(nil)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        panel?.close()
+        guard let panel else { return }
+        panel.close()
         discord.shutdown()
         mixer.shutdown()
     }

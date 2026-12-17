@@ -12,8 +12,12 @@ final class MenuBarWhileOpen {
         self.setPolicy = setPolicy
     }
 
+    deinit {
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+    }
+
     /// Call right before showing the window.
-    func show(_ window: NSWindow) {
+    func show(_ window: NSWindow, onClose: @escaping @MainActor () -> Void = {}) {
         setPolicy(.regular)
         guard observer == nil else { return }
         observer = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] _ in
@@ -22,6 +26,7 @@ final class MenuBarWhileOpen {
                 if let observer = self.observer { NotificationCenter.default.removeObserver(observer) }
                 self.observer = nil
                 self.setPolicy(.accessory)
+                onClose()
             }
         }
     }

@@ -21,7 +21,7 @@ struct AppRow: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
                 Group {
-                    if let icon = app.icon {
+                    if let icon = app.owner.icon {
                         Image(nsImage: icon).resizable()
                     } else {
                         Image(systemName: "app.dashed").resizable()

@@ -2,6 +2,7 @@ import AppKit
 import CoreAudio
 import Foundation
 import Observation
+import Synchronization
 
 struct AppSettings: Codable, Equatable {
     /// 0...2 (0% to 200%).
@@ -14,18 +15,18 @@ struct AppSettings: Codable, Equatable {
 }
 
 struct AudioApp: Identifiable, Equatable {
-    let id: String              // bundle ID of the owning app (or of the process if unknown)
-    let name: String
-    let icon: NSImage?
+    let owner: AppIdentity.Owner
+    var id: String { owner.id }
+    var name: String { owner.name }
     var processObjects: [AudioObjectID]
     var isPlaying: Bool
 
     static func == (a: AudioApp, b: AudioApp) -> Bool {
-        a.id == b.id && a.name == b.name && a.processObjects == b.processObjects && a.isPlaying == b.isPlaying
+        a.owner === b.owner && a.processObjects == b.processObjects && a.isPlaying == b.isPlaying
     }
 }
 
-struct Meter: Equatable {
+@Observable final class Meter {
     var peak: Float = 0
     var reduction: Float = 1
 }
@@ -53,12 +54,7 @@ struct TapFailure: Equatable {
 
 /// What the panel should say about the Audio Capture permission.
 enum PermissionBanner: Equatable {
-    case none
-    /// The system prompt is showing.
-    case requesting
-    /// The prompt was dismissed without a choice.
-    case askAgain
-    case denied
+    case none, requesting, askAgain, denied
     /// The status can't be read; `probing` while "Try anyway" is testing a non-muting tap.
     case unknown(probing: Bool)
 }
@@ -72,7 +68,7 @@ struct MixerEnvironment {
     var listProcesses: @MainActor () -> [AudioProcess]
     var makeTap: TapFactory
     var now: @MainActor () -> Date
-    /// Core Audio listeners and the 1 s poll (off in tests, which drive `refresh()` themselves).
+    /// System listeners and polling (off in tests, which drive `refresh()` themselves).
     var observeSystem: Bool
     /// Where taps are created while the permission is unknown (a prompt there blocks that thread).
     var tapQueue: DispatchQueue = .global(qos: .userInitiated)
@@ -97,34 +93,24 @@ struct MixerEnvironment {
     }
 }
 
-/// Moves a freshly made tap from the background queue back to the main actor.
-private final class TapBox: @unchecked Sendable {
-    let result: Result<MixerTap, Error>?
-    /// The permission changed after the request was queued, so no tap was made.
-    let permissionChanged: Bool
-    init(_ result: Result<MixerTap, Error>?, permissionChanged: Bool = false) {
-        self.result = result
-        self.permissionChanged = permissionChanged
-    }
+/// Transfers ownership to the main actor after background creation.
+private enum TapResult: @unchecked Sendable {
+    case permissionChanged
+    case finished(Result<MixerTap, Error>)
 }
 
-/// A tap being created in the background. Cancelled before it starts (the app no longer wants
-/// one, Discord switched off), it never creates a tap at all.
-private final class TapRequest: @unchecked Sendable {
-    /// The processes it taps; a request whose app's processes changed before it ran is cancelled.
+private final class TapRequest: Sendable {
     let processes: [AudioObjectID]
-    /// A measuring-only tap; a request of the wrong kind by the time it runs is not used.
     let monitorOnly: Bool
-    /// It replaces a tap that was hearing its playing app (a probe upgrading to a muting tap), so
-    /// until it runs it stands in for that tap when pauses are detected.
+    // A queued upgrade stands in for the playing probe when detecting pauses.
     let replacesHeardTap: Bool
-    init(_ processes: [AudioObjectID], monitorOnly: Bool, replacesHeardTap: Bool = false) {
-        self.processes = processes; self.monitorOnly = monitorOnly; self.replacesHeardTap = replacesHeardTap
+    let cancelled = Atomic<Bool>(false)
+
+    init(_ processes: [AudioObjectID], monitorOnly: Bool, replacesHeardTap: Bool) {
+        self.processes = processes
+        self.monitorOnly = monitorOnly
+        self.replacesHeardTap = replacesHeardTap
     }
-    private let lock = NSLock()
-    private var cancelled = false
-    var isCancelled: Bool { lock.withLock { cancelled } }
-    func cancel() { lock.withLock { cancelled = true } }
 }
 
 @MainActor
@@ -151,7 +137,7 @@ final class MixerModel {
     /// Taps being created in the background, by app, with the request's token: a completion only
     /// installs its tap while it is still the latest request (an output change starts a new one).
     @ObservationIgnored private var pendingTaps: [String: TapRequest] = [:] {
-        willSet { for (id, request) in pendingTaps where newValue[id] !== request { request.cancel() } }
+        willSet { for (id, request) in pendingTaps where newValue[id] !== request { request.cancelled.store(true, ordering: .relaxed) } }
     }
     @ObservationIgnored private var params: [String: TapParameters] = [:]
     @ObservationIgnored private var failedProcesses: [String: [AudioObjectID]] = [:]
@@ -164,6 +150,10 @@ final class MixerModel {
     @ObservationIgnored private var listeners: [PropertyListener] = []
     @ObservationIgnored private var pollTimer: Timer?
     @ObservationIgnored private var meterTimer: Timer?
+    @ObservationIgnored private var debugTimer: Timer?
+    @ObservationIgnored private var saveTimer: Timer?
+    @ObservationIgnored private var persisted: [String: AppSettings] = [:]
+    @ObservationIgnored private var stopped = false
     @ObservationIgnored private var lastPermissionCheck = Date.distantPast
     @ObservationIgnored private let defaultsKey = "appSettings"
 
@@ -181,6 +171,7 @@ final class MixerModel {
         if let data = env.defaults.data(forKey: defaultsKey),
            let saved = try? JSONDecoder().decode([String: AppSettings].self, from: data) {
             settings = saved
+            persisted = saved
         }
         permission = env.permission.status()
         lastPermissionCheck = env.now()
@@ -193,14 +184,6 @@ final class MixerModel {
                     MainActor.assumeIsolated { self?.outputDeviceChanged() }
                 },
             ]
-            // "Is playing" has no system-wide notification, so poll it cheaply.
-            pollTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    self.refresh()
-                    self.pollPermission()
-                }
-            }
         }
         refresh()
         if env.observeSystem { startDebugLogging() }
@@ -215,17 +198,24 @@ final class MixerModel {
             update(String(spec[..<eq])) { $0.volume = gain }
         }
         if let id = env["VM_DEBUG_MONITOR"] { setMonitored(true, for: id) }
-        Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+        for p in params.values { p.meteringEnabled.store(true, ordering: .relaxed) }
+        debugTimer = repeating(every: 1) { mixer in
+            let apps = mixer.allGroups.values.map { "\($0.id)\($0.isPlaying ? "*" : "")" }.sorted()
+            print("apps:", apps.joined(separator: " "), "permission:", mixer.permission, "banner:", mixer.banner)
+            for (id, tap) in mixer.taps {
+                let m = tap.params.takeMeters()
+                print(String(format: "tap %@ gain=%.2f peak=%.4f reduction=%.3f", id, tap.params.gain, m.peak, m.reduction))
+            }
+            if !mixer.errors.isEmpty { print("errors:", mixer.errors.mapValues(\.detail)) }
+            fflush(stdout)
+        }
+    }
+
+    private func repeating(every seconds: TimeInterval, _ action: @escaping @MainActor (MixerModel) -> Void) -> Timer {
+        Timer.scheduledTimer(withTimeInterval: seconds, repeats: true) { [weak self] timer in
             MainActor.assumeIsolated {
-                guard let self else { return }
-                let apps = self.allGroups.values.map { "\($0.id)\($0.isPlaying ? "*" : "")" }.sorted()
-                print("apps:", apps.joined(separator: " "), "permission:", self.permission, "banner:", self.banner)
-                for (id, p) in self.params where self.taps[id] != nil {
-                    let m = p.takeMeters()
-                    print(String(format: "tap %@ gain=%.2f peak=%.4f reduction=%.3f", id, p.gain, m.peak, m.reduction))
-                }
-                if !self.errors.isEmpty { print("errors:", self.errors.mapValues(\.detail)) }
-                fflush(stdout)
+                guard let self, !self.stopped else { timer.invalidate(); return }
+                action(self)
             }
         }
     }
@@ -237,11 +227,15 @@ final class MixerModel {
     func update(_ id: String, _ change: (inout AppSettings) -> Void) {
         var s = settings(for: id)
         change(&s)
-        settings[id] = s.isDefault ? nil : s
+        let next = s.isDefault ? nil : s
+        if settings[id] != next {
+            settings[id] = next
+            scheduleSave()
+        } else if failedProcesses[id] == nil { return }
         failedProcesses[id] = nil
-        save()
         applyParameters(id)
         reconcileTap(id)
+        updatePolling()
     }
 
     func reset(_ id: String) {
@@ -253,12 +247,26 @@ final class MixerModel {
         if on { monitored.insert(id) } else { monitored.remove(id) }
         if on { failedProcesses[id] = nil }   // switched on again: a failed tap is tried once more
         reconcileTap(id)
+        updatePolling()
     }
 
-    private func save() {
-        if let data = try? JSONEncoder().encode(settings) {
-            env.defaults.set(data, forKey: defaultsKey)
+    private func scheduleSave() {
+        let deadline = Date(timeIntervalSinceNow: 0.3)
+        if let saveTimer {
+            saveTimer.fireDate = deadline
+        } else {
+            saveTimer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: false) { [weak self] _ in
+                MainActor.assumeIsolated { self?.flushSettings() }
+            }
         }
+    }
+
+    func flushSettings() {
+        saveTimer?.invalidate()
+        saveTimer = nil
+        guard settings != persisted, let data = try? JSONEncoder().encode(settings) else { return }
+        env.defaults.set(data, forKey: defaultsKey)
+        persisted = settings
     }
 
     // MARK: Meters
@@ -267,25 +275,62 @@ final class MixerModel {
 
     func setMetering(_ on: Bool) {
         panelShown = on
+        for p in params.values {
+            _ = p.takeMeters()
+            p.meteringEnabled.store(on || debugTimer != nil, ordering: .relaxed)
+        }
         meterTimer?.invalidate()
         meterTimer = nil
-        guard on else { meters = [:]; return }
-        checkPermission()
-        meterTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 20, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.updateMeters() }
+        if !on {
+            // The drag is over. Return apps left at 100% to their direct path.
+            for id in taps.keys where settings[id] == nil && !monitored.contains(id) {
+                discardTap(id)
+            }
+            forgetInferredGrantIfIdle()
+            endFailedProbe()
+            meters.removeAll()
+            flushSettings()
+            updatePolling()
+            return
         }
+        refresh()
+        checkPermission()
+        meterTimer = repeating(every: 1.0 / 20) { $0.updateMeters() }
     }
 
     private func updateMeters() {
-        var next: [String: Meter] = [:]
-        for (id, p) in params where taps[id] != nil {
-            let m = p.takeMeters()
-            let previous = meters[id] ?? Meter()
-            // Fast rise, slow fall, like a normal VU meter.
-            next[id] = Meter(peak: max(m.peak, previous.peak * 0.8),
-                             reduction: min(m.reduction, previous.reduction + (1 - previous.reduction) * 0.2))
+        for id in meters.keys where taps[id] == nil { meters[id] = nil }
+        for (id, tap) in taps {
+            let m = tap.params.takeMeters()
+            let meter = meters[id] ?? Meter()
+            if meters[id] == nil { meters[id] = meter }
+            // Each row observes only its own level. Stop publishing inaudible tails.
+            let peak = max(m.peak, meter.peak * 0.8)
+            let reduction = min(m.reduction, meter.reduction + (1 - meter.reduction) * 0.2)
+            meter.peak = peak < 0.00001 ? 0 : peak
+            meter.reduction = reduction > 0.99999 ? 1 : reduction
         }
-        if next != meters { meters = next }
+    }
+
+    // Only the panel and unknown-permission probes need live playback state.
+    // Hidden processing taps still need revocation checks, without process scans.
+    var pollInterval: TimeInterval? {
+        if stopped { return nil }
+        if panelShown || !pendingTaps.isEmpty || (permission == .unknown && !taps.isEmpty) { return 1 }
+        return !taps.isEmpty || (permission != .granted && wantsTaps) ? Self.permissionIntervalHidden : nil
+    }
+
+    private func updatePolling() {
+        guard env.observeSystem else { return }
+        let interval = pollInterval
+        guard pollTimer?.timeInterval != interval else { return }
+        pollTimer?.invalidate()
+        pollTimer = interval.map { seconds in
+            repeating(every: seconds) { mixer in
+                if seconds == 1 { mixer.refresh() }
+                mixer.pollPermission()
+            }
+        }
     }
 
     // MARK: Permission
@@ -332,6 +377,7 @@ final class MixerModel {
     /// Unknown status: try a non-muting tap; only audio actually arriving counts as permission.
     func tryAnyway() {
         guard permission == .unknown, !inferredGrant, canTryAnyway else { return }
+        defer { updatePolling() }
         probing = true
         failedProcesses.removeAll()   // a retry tries the apps whose earlier tap failed, too
         for id in allGroups.keys { reconcileTap(id) }
@@ -340,26 +386,28 @@ final class MixerModel {
     /// "Try anyway" needs an app to test with: one adjusted or shown in Discord.
     var canTryAnyway: Bool { wantsTaps }
 
-    /// Called from the 1 s poll: re-reads the permission every 2 s with the panel shown, every 5 s
-    /// otherwise, but only while it matters (the panel is shown, taps exist, or something waits for a grant).
     func pollPermission() {
-        guard panelShown || !taps.isEmpty || !pendingTaps.isEmpty || (permission != .granted && wantsTaps) else { return }
+        guard pollInterval != nil else { return }
         let interval = panelShown ? Self.permissionIntervalShown : Self.permissionIntervalHidden
         if permission == .unknown || env.now().timeIntervalSince(lastPermissionCheck) >= interval {
-            checkPermission()
+            checkPermission(onlyChanges: true)
         }
     }
 
     /// Re-reads the permission and acts on a change: a revocation tears every tap down at once
     /// (so no app stays muted), a grant (re)creates them.
-    func checkPermission() {
+    func checkPermission(onlyChanges: Bool = false) {
+        guard !stopped else { return }
+        defer { updatePolling() }
         lastPermissionCheck = env.now()
         let status = env.permission.status()
+        if onlyChanges && status == permission && status != .unknown { return }
         if status != permission {
-            let wasAllowed = processingAllowed || monitorAllowed
+            let wasAllowed = monitorAllowed
             permission = status
+            for p in params.values { p.detectSignal.store(status == .unknown, ordering: .relaxed) }
             if status != .unknown { probing = false; inferredGrant = false }
-            if wasAllowed && !(processingAllowed || monitorAllowed) { removeAllTaps() }
+            if wasAllowed && !monitorAllowed { removeAllTaps() }
             if status == .granted {
                 // Probes still being created belong to the unknown status: their late results (a
                 // failure would block the tap) are dropped, and the taps are made again, processing.
@@ -373,43 +421,30 @@ final class MixerModel {
 
     private func checkInferredGrant() {
         let now = env.now()
-        if !inferredGrant {
-            guard probing else { return }
-            // Audio from before a pause proves nothing about now: capture may have been revoked since.
-            guard taps.keys.contains(where: { allGroups[$0]?.isPlaying == true }) else { dropAudioFromBeforeThePause(); return }
-            // Only a playing app's probe proves anything now; a paused app's unread audio is from before.
-            var heard = false
-            for (id, tap) in taps where tap.params.takeInputSignal() && allGroups[id]?.isPlaying == true { heard = true; heardTaps.insert(id) }
-            if heard {
-                inferredGrant = true
-                pausedSince = nil
-                failedProcesses.removeAll()
-            }
-            return
-        }
-        // With every tapped app paused nothing can show a revocation. After a while the grant is
-        // proved again: the taps go back to non-muting probes until audio arrives.
+        guard probing || inferredGrant else { return }
         if !anyTapPlaying {
+            if !inferredGrant { dropAudioFromBeforeThePause(); return }
             if pausedSince == nil { pauseSeen(at: now) }
-            let since = pausedSince ?? now
-            if now.timeIntervalSince(since) >= Self.pauseLimit { proveGrantAgain() }
+            if let pausedSince, now.timeIntervalSince(pausedSince) >= Self.pauseLimit { proveGrantAgain() }
             return
         }
-        // pausedSince stays set until a tap is heard again: capture may have been revoked during the
-        // pause, and an app that resumed proves nothing before its tap hears audio.
-        // Capture worked; if every playing app's processing tap now hears only silence, it stopped
-        // working. One app playing digital silence while another is heard is not a revocation.
-        var silent: [String] = [], anyHeard = false
-        // Monitor-only taps count too: without capture they hear silence just the same.
-        for (id, tap) in taps {
-            // A paused app's unread audio is from before its pause and shows nothing about now.
-            let heard = tap.params.takeInputSignal() && allGroups[id]?.isPlaying == true
-            anyHeard = anyHeard || heard
-            if heard { heardTaps.insert(id) } else { heardTaps.remove(id) }
-            if allGroups[id]?.isPlaying == true, !heard { silent.append(id) } else { silentSince[id] = nil }
+
+        // Consume even paused taps' stale audio. One audible playing app proves
+        // capture for all, including other apps playing digital silence.
+        heardTaps.removeAll(keepingCapacity: true)
+        for (id, tap) in taps where tap.params.takeInputSignal() && allGroups[id]?.isPlaying == true {
+            heardTaps.insert(id)
         }
-        if anyHeard { silentSince.removeAll(); pausedSince = nil; return }
-        for id in silent {
+        if !heardTaps.isEmpty {
+            if !inferredGrant { failedProcesses.removeAll() }
+            inferredGrant = true
+            silentSince.removeAll()
+            pausedSince = nil
+            return
+        }
+        guard inferredGrant else { return }
+        for id in taps.keys {
+            guard allGroups[id]?.isPlaying == true else { silentSince[id] = nil; continue }
             let since = silentSince[id] ?? now
             silentSince[id] = since
             if now.timeIntervalSince(since) >= Self.silenceLimit {
@@ -420,19 +455,14 @@ final class MixerModel {
         }
     }
 
-    /// Whether an app is tapped and playing right now, so a revocation would show: an installed tap
-    /// for the app's current processes (not one its replaced helper left), or a queued muting
-    /// request that replaced such a tap after it heard audio (the app's probe just upgraded). A
-    /// request for an app that had no tap or a silent one, or a queued meter, doesn't count.
+    /// Only current processes and upgrades of heard probes can prove capture.
     private var anyTapPlaying: Bool {
         taps.contains { id, tap in
             guard let app = allGroups[id], app.isPlaying else { return false }
             return tap.processObjects == app.processObjects
-        }
-            || pendingTaps.contains { !$0.value.monitorOnly && $0.value.replacesHeardTap && allGroups[$0.key]?.isPlaying == true }
+        } || pendingTaps.contains { !$0.value.monitorOnly && $0.value.replacesHeardTap && allGroups[$0.key]?.isPlaying == true }
     }
 
-    /// Audio heard before every tapped app paused, still unread, proves nothing after they resume.
     private func dropAudioFromBeforeThePause() {
         // Queued probes too: their parameters can hear audio before the result is installed.
         for p in params.values { _ = p.takeInputSignal() }
@@ -459,8 +489,7 @@ final class MixerModel {
         silentSince.removeAll()
     }
 
-    /// "Try anyway" with no tap left (every tap failed, or the apps quit): back to the Try anyway
-    /// banner instead of waiting forever.
+    /// Return to “Try anyway” if every probe failed or quit.
     private func endFailedProbe() {
         guard probing, !inferredGrant, taps.isEmpty, pendingTaps.isEmpty else { return }
         probing = false
@@ -476,6 +505,15 @@ final class MixerModel {
         pausedSince = nil
     }
 
+    private func discardTap(_ id: String) {
+        taps[id] = nil
+        params[id] = nil
+        heardTaps.remove(id)
+        silentSince[id] = nil
+        failedProcesses[id] = nil
+        errors[id] = nil
+    }
+
     private func removeAllTaps() {
         taps.removeAll()
         heardTaps.removeAll()
@@ -486,52 +524,47 @@ final class MixerModel {
     // MARK: Discovery
 
     func refresh() {
+        guard !stopped else { return }
+        defer { updatePolling() }
         let ownPID = getpid()
         var groups: [String: AudioApp] = [:]
-        var order: [String] = []
-
-        for process in env.listProcesses() {
+        let processes = env.listProcesses()
+        AppIdentity.prune(processes)
+        for process in processes {
             guard process.pid > 0, process.pid != ownPID else { continue }
-            let owner = AppIdentity.resolve(pid: process.pid, processBundleID: process.bundleID)
+            let owner = AppIdentity.resolve(process)
 
             if var app = groups[owner.id] {
                 app.processObjects.append(process.object)
                 app.isPlaying = app.isPlaying || process.isRunningOutput
                 groups[owner.id] = app
             } else {
-                groups[owner.id] = AudioApp(id: owner.id, name: owner.name, icon: owner.icon,
+                groups[owner.id] = AudioApp(owner: owner,
                                             processObjects: [process.object], isPlaying: process.isRunningOutput)
-                order.append(owner.id)
             }
         }
 
-        // Taps for apps that no longer have any audio processes are useless now.
-        for id in taps.keys where groups[id] == nil {
-            taps[id] = nil
-        }
         // A request for an app that quit, or whose processes changed, before it ran never starts.
         for (id, request) in pendingTaps where groups[id]?.processObjects != request.processes {
             pendingTaps[id] = nil
         }
 
-        let visible = order.compactMap { groups[$0] }
+        for id in params.keys where groups[id] == nil {
+            discardTap(id)
+        }
+
+        let visible = groups.values
             .filter { $0.isPlaying || taps[$0.id] != nil || settings[$0.id] != nil }
-            .sorted { ($0.isPlaying ? 0 : 1, $0.name.lowercased()) < ($1.isPlaying ? 0 : 1, $1.name.lowercased()) }
+            .sorted { ($0.isPlaying ? 0 : 1, $0.name.lowercased(), $0.id) < ($1.isPlaying ? 0 : 1, $1.name.lowercased(), $1.id) }
 
         allGroups = groups
-        // Every tapped app paused, seen between two polls too: until a tap is heard again an
-        // inferred grant authorizes no new muting tap (see reconcileTap).
-        let tapped = Set(taps.keys).union(pendingTaps.keys)
-        if permission == .unknown, !tapped.isEmpty {
-            if inferredGrant, pausedSince == nil, !anyTapPlaying {
-                pauseSeen(at: env.now(), reconcile: false)   // every app is reconciled below
-            } else if !inferredGrant, !tapped.contains(where: { groups[$0]?.isPlaying == true }) {
-                dropAudioFromBeforeThePause()   // a probe must hear audio after the pause
+        // A pause between polls also invalidates old audio, even for queued probes.
+        if permission == .unknown {
+            if inferredGrant, pausedSince == nil, !anyTapPlaying, !taps.isEmpty || !pendingTaps.isEmpty {
+                pauseSeen(at: env.now(), reconcile: false)
+            } else if !inferredGrant {
+                for (id, p) in params where groups[id]?.isPlaying != true { _ = p.takeInputSignal() }
             }
-        }
-        // A probe whose app paused must hear audio after it resumes, even while another app plays.
-        if permission == .unknown, !inferredGrant {
-            for (id, p) in params where groups[id]?.isPlaying != true { _ = p.takeInputSignal() }
         }
         if visible != apps { apps = visible }
         // Reconciled before an idle grant is forgotten: an app whose queued tap was just dropped
@@ -555,34 +588,21 @@ final class MixerModel {
 
     // MARK: Taps
 
-    private func parameters(for id: String) -> TapParameters {
-        if let p = params[id] { return p }
-        let p = TapParameters()
-        params[id] = p
-        return p
-    }
-
     private func applyParameters(_ id: String) {
+        guard let p = params[id] else { return }
         let s = settings(for: id)
-        let p = parameters(for: id)
         p.gain = Float(s.volume)
         p.limiterEnabled = s.limiterEnabled
         p.threshold = Float(pow(10, s.limiterThresholdDB / 20))
     }
 
-    /// Creates, rebuilds or keeps the tap for an app. Apps at default settings are left
-    /// completely untouched (no tap, no added latency). Once tapped, an app stays tapped
-    /// until its processes change, so dragging a slider through 100% never glitches.
-    /// Monitored apps at default settings get a measuring-only tap that leaves their audio alone.
-    /// No tap exists without the Audio Capture permission: creating one before the prompt is
-    /// answered would block, and a muting tap without permission could silence the app.
+    /// Keep a processing tap through a slider crossing 100%. Never mute before capture works.
     private func reconcileTap(_ id: String) {
         guard let app = allGroups[id] else { return }
         let needsTap = settings[id] != nil || monitored.contains(id)
-        // A new muting tap on an inferred grant needs a tapped app that is playing right now; with
-        // every tapped app paused a revocation would go unseen, so capture is proved again first.
-        // That includes rebuilding a muting tap whose processes changed, and the time after a pause
-        // until a tap is heard again.
+        // An unrelated app must not discard the grant while a replaced helper is reconciled.
+        guard needsTap || taps[id] != nil || pendingTaps[id] != nil else { return }
+        // A pause could hide revocation. Prove capture again before muting a new process.
         let keepsMutingTap = taps[id].map { !$0.monitorOnly && $0.processObjects == app.processObjects } ?? false
         if settings[id] != nil, !keepsMutingTap, pendingTaps[id]?.monitorOnly != false, permission == .unknown, inferredGrant,
            pausedSince != nil || !anyTapPlaying {
@@ -594,12 +614,7 @@ final class MixerModel {
         var replacesHeardTap = false
         if let tap = taps[id] {
             let stale = tap.processObjects != app.processObjects
-            let upgrade = tap.monitorOnly && wantProcessing
-            // Only a lost permission turns a processing tap back into a monitor; an app returning to
-            // default settings keeps its tap, so a drag through 100% never rebuilds it.
-            let downgrade = !tap.monitorOnly && !processingAllowed
-            let unneeded = tap.monitorOnly && !wantMonitor && !wantProcessing
-            if !stale && !upgrade && !downgrade && !unneeded { return }
+            if !stale && (tap.monitorOnly ? wantMonitor : processingAllowed) { return }
             // Only a tap that heard its app proves capture; a meter that never delivered audio doesn't.
             replacesHeardTap = !stale && app.isPlaying && heardTaps.contains(id)
             heardTaps.remove(id)
@@ -608,11 +623,9 @@ final class MixerModel {
         // Only a volume change asks: a meter alone (Discord, on joining a voice channel) never shows the prompt.
         if settings[id] != nil && permission == .notDetermined && !requestAttempted { requestPermission() }
         guard wantProcessing || wantMonitor else {
+            pendingTaps[id] = nil
             forgetInferredGrantIfIdle()
-            if pendingTaps[id] != nil {
-                pendingTaps[id] = nil   // not wanted any more: a request that has not started never starts
-                endFailedProbe()
-            }
+            endFailedProbe()
             return
         }
         // A queued request of the other kind (muting where only a meter is wanted now) never starts.
@@ -621,53 +634,49 @@ final class MixerModel {
 
         // Every tap gets its own parameters, so audio an older tap still delivers (one being torn
         // down, or a discarded request's) never counts as this tap hearing anything.
-        params[id] = TapParameters()
+        let p = TapParameters()
+        p.meteringEnabled.store(panelShown || debugTimer != nil, ordering: .relaxed)
+        p.detectSignal.store(permission == .unknown, ordering: .relaxed)
+        params[id] = p
         applyParameters(id)
-        let processes = app.processObjects, device = outputDevice, p = parameters(for: id)
+        let processes = app.processObjects, device = outputDevice
         let name = app.name, monitorOnly = !wantProcessing, makeTap = env.makeTap
-        // A probe must hear audio itself: a flag the previous tap set (and nobody read) proves nothing.
-        if monitorOnly, permission == .unknown, !inferredGrant { _ = p.takeInputSignal() }
+        // A stale grant could block the main thread on a new permission prompt.
+        if permission == .granted || !monitorOnly {
+            guard env.permission.status() == permission else { checkPermission(); return }
+        }
+        let create = { Result { try makeTap(processes, device, p, name, monitorOnly) } }
         if permission == .granted {
-            // The grant may have been revoked or reset since the last poll; a tap made on the main
-            // thread then would block on a new prompt.
-            guard env.permission.status() == .granted else { checkPermission(); return }
-            install(Result { try makeTap(processes, device, p, name, monitorOnly) }, for: id, processes: processes)
-        } else {
-            // A muting tap on an unknown status relies on the inferred grant; a denial preflight
-            // already reports ends it now, not at the next poll.
-            if !monitorOnly { guard env.permission.status() == permission else { checkPermission(); return } }
-            // Unknown status: macOS might still show a prompt, which blocks the creating thread.
-            let request = TapRequest(processes, monitorOnly: monitorOnly, replacesHeardTap: replacesHeardTap)
-            pendingTaps[id] = request
-            let readStatus = env.permission.backgroundStatus(), queuedWith = permission
-            env.tapQueue.async {
-                // A tap relies on the status it was queued with; a denial (or a reset) reported since
-                // stops it here, not only at the next poll. A probe too: it never taps after a denial.
-                let changed = !request.isCancelled && readStatus() != queuedWith
-                let box = request.isCancelled || changed ? TapBox(nil, permissionChanged: changed)
-                    : TapBox(Result { try makeTap(processes, device, p, name, monitorOnly) })
-                DispatchQueue.main.async {
-                    MainActor.assumeIsolated {
-                        if box.permissionChanged {
-                            if self.pendingTaps[id] === request { self.pendingTaps[id] = nil }
-                            self.checkPermission()
-                            return
-                        }
-                        // An older request's tap (for example for the previous output device) is dropped.
-                        guard self.pendingTaps[id] === request, let result = box.result else { return }
-                        self.pendingTaps[id] = nil
-                        // The app quit or its processes changed meanwhile: this tap is for processes that are gone.
-                        guard self.allGroups[id]?.processObjects == processes, self.stillWants(request, for: id) else {
-                            self.reconcileTap(id)
-                            self.endFailedProbe()   // the only app tried may be gone
-                            return
-                        }
-                        self.install(result, for: id, processes: processes)
-                        self.reconcileTap(id)
-                        self.endFailedProbe()
-                    }
-                }
+            install(create(), for: id, processes: processes)
+            return
+        }
+
+        // Unknown permission may prompt. Recheck on the worker just before creation.
+        let request = TapRequest(processes, monitorOnly: monitorOnly, replacesHeardTap: replacesHeardTap)
+        pendingTaps[id] = request
+        let readStatus = env.permission.backgroundStatus(), queuedWith = permission
+        env.tapQueue.async { [weak self] in
+            guard !request.cancelled.load(ordering: .relaxed) else { return }
+            let changed = readStatus() != queuedWith
+            guard !request.cancelled.load(ordering: .relaxed) else { return }
+            let result: TapResult = changed ? .permissionChanged : .finished(create())
+            DispatchQueue.main.async { [weak self] in self?.finish(request, for: id, result: result) }
+        }
+    }
+
+    private func finish(_ request: TapRequest, for id: String, result: TapResult) {
+        guard !stopped, pendingTaps[id] === request else { return }
+        pendingTaps[id] = nil
+        switch result {
+        case .permissionChanged:
+            checkPermission()
+        case .finished(let tap):
+            if allGroups[id]?.processObjects == request.processes, stillWants(request, for: id) {
+                install(tap, for: id, processes: request.processes)
             }
+            reconcileTap(id)
+            endFailedProbe()
+            updatePolling()
         }
     }
 
@@ -717,16 +726,46 @@ final class MixerModel {
     func testOutputDeviceChanged() { outputDeviceChanged() }
 
     func shutdown() {
+        stopped = true
+        flushSettings()
+        listeners.removeAll()
         removeAllTaps()
+        params.removeAll()
         pollTimer?.invalidate()
         meterTimer?.invalidate()
+        debugTimer?.invalidate()
     }
 }
 
 /// Maps an audio-producing process (often a helper like "Discord Helper (Renderer)" or
 /// "com.apple.WebKit.GPU") to the user-facing app that owns it.
 enum AppIdentity {
-    struct Owner { let id: String; let name: String; let icon: NSImage? }
+    final class Owner {
+        let id: String
+        let name: String
+        let pid: pid_t
+
+        init(id: String, name: String, pid: pid_t) {
+            self.id = id
+            self.name = name
+            self.pid = pid
+        }
+
+        @MainActor lazy var icon: NSImage? = {
+            guard let source = NSRunningApplication(processIdentifier: pid)?.icon,
+                  let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 40, pixelsHigh: 40,
+                      bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                      colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+                  let context = NSGraphicsContext(bitmapImageRep: bitmap) else { return nil }
+            NSGraphicsContext.saveGraphicsState()
+            defer { NSGraphicsContext.restoreGraphicsState() }
+            NSGraphicsContext.current = context
+            source.draw(in: NSRect(x: 0, y: 0, width: 40, height: 40))
+            let icon = NSImage(size: NSSize(width: 20, height: 20))
+            icon.addRepresentation(bitmap)
+            return icon
+        }()
+    }
 
     private typealias ResponsibleFn = @convention(c) (pid_t) -> pid_t
     private static let responsiblePID: ResponsibleFn? = {
@@ -734,13 +773,29 @@ enum AppIdentity {
         return unsafeBitCast(sym, to: ResponsibleFn.self)
     }()
 
-    @MainActor private static var cache: [pid_t: Owner] = [:]
+    private struct Key: Hashable {
+        let pid: pid_t
+        let bundle: String
+        let object: AudioObjectID
+        init(_ process: AudioProcess) {
+            pid = process.pid
+            bundle = process.bundleID
+            object = process.object
+        }
+    }
 
-    @MainActor
-    static func resolve(pid: pid_t, processBundleID: String) -> Owner {
-        if let cached = cache[pid] { return cached }
-        let owner = lookup(pid: pid, processBundleID: processBundleID)
-        cache[pid] = owner
+    @MainActor private static var cache: [Key: Owner] = [:]
+
+    @MainActor static func prune(_ processes: [AudioProcess]) {
+        let live = Set(processes.lazy.map(Key.init))
+        for key in cache.keys where !live.contains(key) { cache[key] = nil }
+    }
+
+    @MainActor static func resolve(_ process: AudioProcess) -> Owner {
+        let key = Key(process)
+        if let cached = cache[key] { return cached }
+        let owner = lookup(pid: key.pid, processBundleID: key.bundle)
+        cache[key] = owner
         return owner
     }
 
@@ -748,7 +803,7 @@ enum AppIdentity {
     private static func lookup(pid: pid_t, processBundleID: String) -> Owner {
         func owner(_ app: NSRunningApplication) -> Owner? {
             guard let id = app.bundleIdentifier else { return nil }
-            return Owner(id: id, name: app.localizedName ?? id, icon: app.icon)
+            return Owner(id: id, name: app.localizedName ?? id, pid: app.processIdentifier)
         }
 
         // 1. The process that macOS holds responsible (e.g. Safari for its WebKit GPU process).
@@ -775,6 +830,6 @@ enum AppIdentity {
         let app = NSRunningApplication(processIdentifier: pid)
         let id = processBundleID.isEmpty ? "pid.\(pid)" : processBundleID
         let name = app?.localizedName ?? processBundleID.split(separator: ".").last.map(String.init) ?? "PID \(pid)"
-        return Owner(id: id, name: name, icon: app?.icon)
+        return Owner(id: id, name: name, pid: pid)
     }
 }

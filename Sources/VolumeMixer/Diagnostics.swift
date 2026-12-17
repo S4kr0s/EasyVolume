@@ -22,7 +22,7 @@ extension DiscordFeature {
 enum EasyVolumeAbout {
     @MainActor static func info(mixer: MixerModel, discord: DiscordFeature) -> AboutInfo {
         AboutInfo(license: "GPL-3.0",
-                  repository: URL(string: "https://github.com/S4kr0s/EasyVolume")!,
+                  repository: URL(string: "https://github.com/S4kr0s/EasyVolume") ?? AboutInfo.website,
                   support: [],
                   diagnosticsFields: { mixer.diagnosticsFields + [discord.diagnosticsField] })
     }
