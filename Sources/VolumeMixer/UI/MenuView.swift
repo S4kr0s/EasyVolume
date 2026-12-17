@@ -3,6 +3,10 @@ import EasyUpdater
 import ServiceManagement
 import SwiftUI
 
+private func sectionTitle(_ title: LocalizedStringKey) -> some View {
+    Text(title).font(EasyTokens.sectionLabel).foregroundStyle(EasyTokens.inkSecondary)
+}
+
 struct MenuView: View {
     let mixer: MixerModel
     let discord: DiscordFeature
@@ -14,7 +18,7 @@ struct MenuView: View {
         Panel("EasyVolume", settings: settings, quit: { NSApp.terminate(nil) },
               hostBacked: true, maxBodyHeight: maxBodyHeight) {
             PermissionBannerView(mixer: mixer)
-            Text("Apps").font(EasyTokens.sectionLabel).foregroundStyle(EasyTokens.inkSecondary)
+            sectionTitle("Apps")
             if mixer.apps.isEmpty {
                 Text("No apps are playing audio right now.")
                     .font(EasyTokens.body)
@@ -42,41 +46,32 @@ struct PermissionBannerView: View {
         case .none:
             EmptyView()
         case .requesting:
-            note("Allow System Audio Recording in the prompt so EasyVolume can change app volumes.")
+            note("Allow System Audio Recording in the prompt so EasyVolume can change app volumes.") { EmptyView() }
         case .askAgain:
             note("EasyVolume needs System Audio Recording permission to change app volumes.") {
                 Button("Ask again") { mixer.requestPermission() }
             }
         case .denied:
-            note("EasyVolume needs System Audio Recording permission to change app volumes. Apps play normally until you allow it.") {
-                Button("Open System Settings") { TCCAudioCapturePermission.openSystemSettings() }
-            }
-        case .unknown(let probing):
-            if probing {
-                note("Checking whether audio capture works. Play some audio in an app you adjusted.") {
-                    Button("Open System Settings") { TCCAudioCapturePermission.openSystemSettings() }
-                }
-            } else {
-                note("EasyVolume couldn't check the System Audio Recording permission.") {
-                    Button("Try anyway") { mixer.tryAnyway() }.disabled(!mixer.canTryAnyway)
-                        .help("Change an app's volume first, then try again.")
-                    Button("Open System Settings") { TCCAudioCapturePermission.openSystemSettings() }
-                }
+            note("EasyVolume needs System Audio Recording permission to change app volumes. Apps play normally until you allow it.") { settings }
+        case .unknown(true):
+            note("Checking whether audio capture works. Play some audio in an app you adjusted.") { settings }
+        case .unknown(false):
+            note("EasyVolume couldn't check the System Audio Recording permission.") {
+                Button("Try anyway") { mixer.tryAnyway() }.disabled(!mixer.canTryAnyway)
+                    .help("Change an app's volume first, then try again.")
+                settings
             }
         }
     }
 
-    private func note(_ text: LocalizedStringKey) -> some View {
-        note(text) { EmptyView() }
+    private var settings: some View {
+        Button("Open System Settings") { TCCAudioCapturePermission.openSystemSettings() }
     }
 
     private func note<Buttons: View>(_ text: LocalizedStringKey, @ViewBuilder buttons: () -> Buttons) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(text)
-                .font(EasyTokens.body)
-                .fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: 8) { buttons() }
-                .controlSize(.small)
+            Text(text).font(EasyTokens.body).fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8, content: buttons).controlSize(.small)
         }
         .mixerTile()
     }
@@ -94,17 +89,16 @@ struct MixerSettings: View {
     let discord: DiscordFeature
     let mixer: MixerModel
     let updater: AppUpdater
-    @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
+    @State private var launchAtLogin = false
     @State private var showLoginNote = LoginItemNote.isShown()
 
     var body: some View {
         VStack(alignment: .leading, spacing: EasyTokens.space3) {
-            Text("General").font(EasyTokens.sectionLabel).foregroundStyle(EasyTokens.inkSecondary)
+            sectionTitle("General")
             Toggle("Launch at login", isOn: Binding(get: { launchAtLogin }, set: { on in
                 if on { try? SMAppService.mainApp.register() } else { try? SMAppService.mainApp.unregister() }
                 launchAtLogin = SMAppService.mainApp.status == .enabled
             }))
-            .toggleStyle(.checkbox)
             if showLoginNote {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Coming from Volume Mixer? Turn Launch at login on again, and remove the old VolumeMixer entry in System Settings → General → Login Items.")
@@ -121,21 +115,21 @@ struct MixerSettings: View {
 
             Divider()
 
-            Text("Updates").font(EasyTokens.sectionLabel).foregroundStyle(EasyTokens.inkSecondary)
+            sectionTitle("Updates")
             UpdateSettings(updater)
 
             Divider()
 
-            Text("Advanced").font(EasyTokens.sectionLabel).foregroundStyle(EasyTokens.inkSecondary)
+            sectionTitle("Advanced")
             Toggle("Show Discord voice channel", isOn: Binding(get: { discord.isEnabled },
                                                                set: { discord.setEnabled($0) }))
-                .toggleStyle(.checkbox)
             Text("Shows who is in your Discord voice channel. Needs your own Discord application; off by default.")
                 .font(EasyTokens.hint)
                 .foregroundStyle(EasyTokens.inkSecondary)
                 .fixedSize(horizontal: false, vertical: true)
-            Link("How to set it up", destination: URL(string: "https://github.com/S4kr0s/EasyVolume/blob/main/docs/DISCORD.md")!)
-                .font(EasyTokens.hint)
+            if let url = URL(string: "https://github.com/S4kr0s/EasyVolume/blob/main/docs/DISCORD.md") {
+                Link("How to set it up", destination: url).font(EasyTokens.hint)
+            }
 
             Divider()
 
@@ -145,6 +139,7 @@ struct MixerSettings: View {
             }
             .controlSize(.small)
         }
+        .toggleStyle(.checkbox)
         .onAppear { launchAtLogin = SMAppService.mainApp.status == .enabled }
         .padding(EasyTokens.space6)
         .frame(width: 320, alignment: .leading)

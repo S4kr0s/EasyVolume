@@ -12,37 +12,57 @@ final class DiscordIPC: @unchecked Sendable {
     /// Called on the main queue when the socket closes.
     var onClose: ((String) -> Void)?
 
-    private var fd: Int32 = -1
+    // One session per IPC. Shutdown wakes a blocked reader. Only that reader closes
+    // the descriptor, after all writers have relinquished it.
+    private var fd: Int32?
+    private var started = false
     private let readQueue = DispatchQueue(label: "EasyVolume.discord.read")
     private let writeLock = NSLock()
     private var pending: [String: (Result<JSON, Error>) -> Void] = [:]
-    private let pendingLock = NSLock()
 
     struct RPCError: Error, CustomStringConvertible {
         let message: String
         var description: String { message }
     }
 
-    var isConnected: Bool { fd >= 0 }
+    var isConnected: Bool { writeLock.withLock { fd != nil } }
 
     func connect(clientID: String) throws {
         let tmp = ProcessInfo.processInfo.environment["TMPDIR"] ?? NSTemporaryDirectory()
         for i in 0..<10 {
             let path = (tmp as NSString).appendingPathComponent("discord-ipc-\(i)")
             if let socket = Self.openSocket(path) {
-                fd = socket
-                break
+                try start(socket: socket, clientID: clientID)
+                return
             }
         }
-        guard fd >= 0 else { throw RPCError(message: String(localized: "Discord is not running (no RPC socket found).")) }
+        throw RPCError(message: String(localized: "Discord is not running (no RPC socket found)."))
+    }
 
-        try write(.handshake, ["v": 1, "client_id": clientID])
-        readQueue.async { [weak self] in self?.readLoop() }
+    func start(socket: Int32, clientID: String) throws {
+        try writeLock.withLock {
+            guard !started else {
+                close(socket)
+                throw RPCError(message: String(localized: "Writing to Discord failed."))
+            }
+            started = true
+            fd = socket
+        }
+        do {
+            try write(.handshake, ["v": 1, "client_id": clientID])
+        } catch {
+            disconnect()
+            close(socket)
+            throw error
+        }
+        readQueue.async { self.readLoop(socket) }
     }
 
     func disconnect() {
-        if fd >= 0 { close(fd) }
-        fd = -1
+        writeLock.withLock {
+            if let fd { shutdown(fd, SHUT_RDWR) }
+            fd = nil
+        }
     }
 
     /// Sends a command and calls `completion` on the main queue with its `data` (or the error).
@@ -51,13 +71,14 @@ final class DiscordIPC: @unchecked Sendable {
         var payload: JSON = ["cmd": cmd, "args": args, "nonce": nonce]
         if let evt { payload["evt"] = evt }
         if let completion {
-            pendingLock.withLock { pending[nonce] = completion }
+            writeLock.withLock { pending[nonce] = completion }
         }
         do {
             try write(.frame, payload)
         } catch {
-            _ = pendingLock.withLock { pending.removeValue(forKey: nonce) }
-            DispatchQueue.main.async { completion?(.failure(error)) }
+            // The reader may already have drained this continuation.
+            let failed = writeLock.withLock { pending.removeValue(forKey: nonce) }
+            if let failed { DispatchQueue.main.async { failed(.failure(error)) } }
         }
     }
 
@@ -68,11 +89,11 @@ final class DiscordIPC: @unchecked Sendable {
     }
 
     func subscribe(_ evt: String, args: JSON = [:]) {
-        send("SUBSCRIBE", args: args, evt: evt) { _ in }
+        send("SUBSCRIBE", args: args, evt: evt, completion: nil)
     }
 
     func unsubscribe(_ evt: String, args: JSON = [:]) {
-        send("UNSUBSCRIBE", args: args, evt: evt) { _ in }
+        send("UNSUBSCRIBE", args: args, evt: evt, completion: nil)
     }
 
     // MARK: Socket
@@ -94,38 +115,44 @@ final class DiscordIPC: @unchecked Sendable {
             }
         }
         if !ok { close(s); return nil }
-        var one: Int32 = 1
-        setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
         return s
     }
 
     private func write(_ op: Opcode, _ payload: JSON) throws {
         let body = try JSONSerialization.data(withJSONObject: payload)
-        var header = Data(count: 8)
-        header.withUnsafeMutableBytes { raw in
-            raw.storeBytes(of: op.rawValue.littleEndian, toByteOffset: 0, as: UInt32.self)
-            raw.storeBytes(of: UInt32(body.count).littleEndian, toByteOffset: 4, as: UInt32.self)
-        }
-        let frame = header + body
+        guard let length = UInt32(exactly: body.count) else { throw RPCError(message: String(localized: "Writing to Discord failed.")) }
+        var frame = [op.rawValue.littleEndian, length.littleEndian].withUnsafeBytes { Data($0) }
+        frame.append(body)
         try writeLock.withLock {
-            guard fd >= 0 else { throw RPCError(message: String(localized: "Not connected to Discord.")) }
+            guard let fd else { throw RPCError(message: String(localized: "Not connected to Discord.")) }
             var sent = 0
             try frame.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
                 while sent < frame.count {
-                    let n = Darwin.write(fd, raw.baseAddress! + sent, frame.count - sent)
-                    if n <= 0 { throw RPCError(message: String(localized: "Writing to Discord failed.")) }
+                    let n = Darwin.send(fd, base + sent, frame.count - sent, MSG_DONTWAIT | MSG_NOSIGNAL)
+                    if n < 0 && errno == EINTR { continue }
+                    guard n > 0 else {
+                        shutdown(fd, SHUT_RDWR)
+                        self.fd = nil
+                        throw RPCError(message: String(localized: "Writing to Discord failed."))
+                    }
                     sent += n
                 }
             }
         }
     }
 
-    private func readExactly(_ count: Int) -> Data? {
+    static let maxFrameLength = 1 << 20
+
+    private static func readExactly(_ count: Int, from fd: Int32) -> Data? {
+        guard count > 0, count <= maxFrameLength else { return nil }
         var data = Data(count: count)
         var got = 0
         let ok = data.withUnsafeMutableBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return false }
             while got < count {
-                let n = read(fd, raw.baseAddress! + got, count - got)
+                let n = read(fd, base + got, count - got)
+                if n < 0 && errno == EINTR { continue }
                 if n <= 0 { return false }
                 got += n
             }
@@ -134,32 +161,37 @@ final class DiscordIPC: @unchecked Sendable {
         return ok ? data : nil
     }
 
-    private func readLoop() {
+    static func readFrame(from socket: Int32) -> (Opcode, Data)? {
+        guard let header = readExactly(8, from: socket) else { return nil }
+        let op = header.withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(as: UInt32.self)) }
+        let length = header.withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self)) }
+        guard let opcode = Opcode(rawValue: op), let data = readExactly(Int(length), from: socket) else { return nil }
+        return (opcode, data)
+    }
+
+    private func readLoop(_ socket: Int32) {
         var reason = String(localized: "Discord closed the connection.")
-        while fd >= 0 {
-            guard let header = readExactly(8) else { break }
-            let op = header.withUnsafeBytes { UInt32(littleEndian: $0.load(fromByteOffset: 0, as: UInt32.self)) }
-            let length = header.withUnsafeBytes { UInt32(littleEndian: $0.load(fromByteOffset: 4, as: UInt32.self)) }
-            guard let body = readExactly(Int(length)) else { break }
+        frames: while let (op, body) = Self.readFrame(from: socket) {
             let json = (try? JSONSerialization.jsonObject(with: body)) as? JSON ?? [:]
 
-            switch Opcode(rawValue: op) {
+            switch op {
             case .ping:
                 try? write(.pong, json)
             case .close:
                 reason = json["message"] as? String ?? reason
-                disconnect()
+                break frames
             case .frame:
                 handle(json)
             default:
                 break
             }
         }
-        let pendingCalls = pendingLock.withLock { () -> [(Result<JSON, Error>) -> Void] in
-            defer { pending.removeAll() }
-            return Array(pending.values)
-        }
         disconnect()
+        close(socket)
+        let pendingCalls = writeLock.withLock {
+            defer { pending.removeAll() }
+            return pending.values
+        }
         DispatchQueue.main.async { [weak self] in
             pendingCalls.forEach { $0(.failure(RPCError(message: reason))) }
             self?.onClose?(reason)
@@ -184,7 +216,7 @@ final class DiscordIPC: @unchecked Sendable {
             return
         }
         guard let nonce = json["nonce"] as? String,
-              let completion = pendingLock.withLock({ pending.removeValue(forKey: nonce) }) else { return }
+              let completion = writeLock.withLock({ pending.removeValue(forKey: nonce) }) else { return }
         let result: Result<JSON, Error> = evt == "ERROR"
             ? .failure(RPCError(message: Self.errorMessage(data)))
             : .success(data)

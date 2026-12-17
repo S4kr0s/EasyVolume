@@ -39,16 +39,12 @@ struct DiscordSection: View {
                     Text("Approve the request in Discord to continue…")
                         .font(.callout)
                         .foregroundStyle(.secondary)
-                case .connecting:
-                    EmptyView()
                 case .discordNotRunning:
                     Text("Discord isn't running. It will connect automatically when it starts.")
                         .font(.callout).foregroundStyle(.secondary)
-                case .disconnected:
-                    EmptyView()
                 case .failed(let message):
                     Text(verbatim: message).font(.callout).foregroundStyle(EasyTokens.danger)
-                case .notConfigured:
+                case .notConfigured, .connecting, .disconnected:
                     EmptyView()
                 }
             }
@@ -83,12 +79,8 @@ struct DiscordSection: View {
         default:
             HStack(spacing: 8) {
                 Button("Connect") { discord.connect() }
-                Button {
-                    showSetup.toggle()
-                } label: {
-                    Image(systemName: "gearshape")
-                }
-                .buttonStyle(.borderless)
+                Button { showSetup.toggle() } label: { Image(systemName: "gearshape") }
+                    .buttonStyle(.borderless)
             }
             .controlSize(.small)
         }
@@ -147,8 +139,9 @@ private struct DiscordSetup: View {
             .font(.caption)
             .foregroundStyle(.secondary)
 
-            Link("Open Developer Portal", destination: URL(string: "https://discord.com/developers/applications")!)
-                .font(.caption)
+            if let url = URL(string: "https://discord.com/developers/applications") {
+                Link("Open Developer Portal", destination: url).font(.caption)
+            }
 
             TextField("Client ID", text: $clientID)
             SecureField("Client Secret", text: $secret)

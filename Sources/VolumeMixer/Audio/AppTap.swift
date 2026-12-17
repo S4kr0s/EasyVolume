@@ -5,7 +5,9 @@ import Synchronization
 
 /// Parameters shared between the UI (main thread) and the realtime IOProc.
 /// Floats are stored as their bit patterns in atomics so the audio thread never takes a lock.
-final class TapParameters: @unchecked Sendable {
+final class TapParameters: Sendable {
+    let meteringEnabled = Atomic<Bool>(false)
+    let detectSignal = Atomic<Bool>(false)
     private let gainBits = Atomic<UInt32>(Float(1).bitPattern)
     private let thresholdBits = Atomic<UInt32>(Float(1).bitPattern)
     private let limiterOn = Atomic<Bool>(false)
@@ -32,17 +34,15 @@ final class TapParameters: @unchecked Sendable {
 
     /// Audio thread: report the loudest output sample and the deepest limiter gain reduction of a buffer.
     func report(peak: Float, reduction: Float) {
-        if peak > Float(bitPattern: peakBits.load(ordering: .relaxed)) {
-            peakBits.store(peak.bitPattern, ordering: .relaxed)
-        }
-        if reduction < Float(bitPattern: reductionBits.load(ordering: .relaxed)) {
-            reductionBits.store(reduction.bitPattern, ordering: .relaxed)
-        }
+        // Nonnegative IEEE floats sort by their bit patterns. Each update is
+        // indivisible with respect to the UI's exchange-and-reset.
+        if peak.isFinite { _ = peakBits.max(peak.bitPattern, ordering: .relaxed) }
+        _ = reductionBits.min(reduction.bitPattern, ordering: .relaxed)
     }
 
     /// Audio thread: note that the tap delivered real (non-silent) audio.
     func reportInputSignal() {
-        if !inputSignal.load(ordering: .relaxed) { inputSignal.store(true, ordering: .relaxed) }
+        inputSignal.store(true, ordering: .relaxed)
     }
 
     /// Main thread: whether non-silent input arrived since the last call (and reset).
@@ -59,8 +59,8 @@ final class TapParameters: @unchecked Sendable {
 }
 
 /// State touched only by the audio thread.
-private struct DSPState {
-    var currentGain: Float = 1
+struct DSPState {
+    var currentGain: Double = 1  // Float glides can stall several ulps short of the target
     var envelope: Float = 1      // limiter gain, 1 == no reduction
     var releaseCoef: Float = 0
     var gainSmoothCoef: Float = 0
@@ -78,12 +78,17 @@ private struct DSPState {
 final class AppTap: MixerTap {
     let params: TapParameters
     let monitorOnly: Bool
-    private(set) var processObjects: [AudioObjectID]
+    let processObjects: [AudioObjectID]
 
     private var tapID = AudioObjectID(kAudioObjectUnknown)
     private var aggregateID = AudioObjectID(kAudioObjectUnknown)
     private var ioProcID: AudioDeviceIOProcID?
-    private let queue = DispatchQueue(label: "EasyVolume.io", qos: .userInteractive)
+    private struct RenderContext {
+        let params: Unmanaged<TapParameters>
+        let monitorOnly: Bool
+        var state: DSPState
+    }
+    private var context: UnsafeMutablePointer<RenderContext>?
 
     init(processObjects: [AudioObjectID], outputDevice: AudioObjectID, params: TapParameters, name: String,
          monitorOnly: Bool = false) throws {
@@ -132,13 +137,22 @@ final class AppTap: MixerTap {
 
         var dsp = DSPState()
         dsp.configure(sampleRate: aggregateID.read(kAudioDevicePropertyNominalSampleRate, default: Float64(48_000)))
-        dsp.currentGain = params.gain
-        let params = self.params
-        let monitorOnly = self.monitorOnly
-
-        try check(AudioDeviceCreateIOProcIDWithBlock(&ioProcID, aggregateID, queue) { _, input, _, output, _ in
-            process(input: input, output: output, params: params, monitorOnly: monitorOnly, state: &dsp)
-        }, "Creating IOProc for \(name)")
+        dsp.currentGain = Double(params.gain)
+        // A C IOProc avoids both dispatch and Swift block-bridging retains. The
+        // context has one writer (HAL) between AudioDeviceStart and teardown.
+        let render = UnsafeMutablePointer<RenderContext>.allocate(capacity: 1)
+        render.initialize(to: RenderContext(params: .passRetained(params), monitorOnly: monitorOnly, state: dsp))
+        context = render
+        try check(AudioDeviceCreateIOProcID(aggregateID, { _, _, input, _, output, _, raw in
+            guard let render = raw?.assumingMemoryBound(to: RenderContext.self) else { return kAudio_ParamError }
+            // The context owns params through teardown. Borrow without ARC on this thread.
+            render.pointee.params._withUnsafeGuaranteedRef { params in
+                process(input: input, output: output, params: params,
+                        monitorOnly: render.pointee.monitorOnly, state: &render.pointee.state)
+            }
+            return noErr
+        }, render, &ioProcID), "Creating IOProc for \(name)")
+        guard let ioProcID else { throw CoreAudioError(status: -1, what: "Missing IOProc") }
         disableNonTapInputs()
         try check(AudioDeviceStart(aggregateID, ioProcID), "Starting audio for \(name)")
     }
@@ -151,30 +165,47 @@ final class AppTap: MixerTap {
         var addr = address(kAudioDevicePropertyIOProcStreamUsage, scope: kAudioObjectPropertyScopeInput)
         var size: UInt32 = 0
         guard AudioObjectGetPropertyDataSize(aggregateID, &addr, 0, nil, &size) == noErr,
-              size >= UInt32(MemoryLayout<AudioHardwareIOProcStreamUsage>.size) else { return }
+              size >= MemoryLayout<AudioHardwareIOProcStreamUsage>.size, size <= 1 << 20 else { return }
+        let capacity = size
         let raw = UnsafeMutableRawPointer.allocate(byteCount: Int(size), alignment: 16)
         defer { raw.deallocate() }
         let usage = raw.bindMemory(to: AudioHardwareIOProcStreamUsage.self, capacity: 1)
         usage.pointee.mIOProc = unsafeBitCast(ioProcID, to: UnsafeMutableRawPointer.self)
-        guard AudioObjectGetPropertyData(aggregateID, &addr, 0, nil, &size, raw) == noErr else { return }
-        let count = Int(usage.pointee.mNumberStreams)
-        guard count > 1 else { return }
-        let flags = (raw + MemoryLayout<AudioHardwareIOProcStreamUsage>.offset(of: \.mStreamIsOn)!)
-            .bindMemory(to: UInt32.self, capacity: count)
-        for i in 0..<count { flags[i] = i == count - 1 ? 1 : 0 }
+        guard AudioObjectGetPropertyData(aggregateID, &addr, 0, nil, &size, raw) == noErr,
+              size <= capacity, Self.selectTapStream(raw, byteCount: Int(size)) else { return }
         AudioObjectSetPropertyData(aggregateID, &addr, 0, nil, size, raw)
     }
 
+    static func selectTapStream(_ raw: UnsafeMutableRawPointer, byteCount: Int) -> Bool {
+        typealias Usage = AudioHardwareIOProcStreamUsage
+        guard byteCount >= MemoryLayout<Usage>.size,
+              let offset = MemoryLayout<Usage>.offset(of: \.mStreamIsOn) else { return false }
+        let count = Int(raw.assumingMemoryBound(to: Usage.self).pointee.mNumberStreams)
+        guard count > 1, count <= (byteCount - offset) / MemoryLayout<UInt32>.stride else { return false }
+        let flags = (raw + offset).assumingMemoryBound(to: UInt32.self)
+        for i in 0..<count { flags[i] = i == count - 1 ? 1 : 0 }
+        return true
+    }
+
     func stop() {
+        var detached = true
+        if let ioProcID {
+            AudioDeviceStop(aggregateID, ioProcID)
+            detached = AudioDeviceDestroyIOProcID(aggregateID, ioProcID) == noErr
+            self.ioProcID = nil
+        }
         if aggregateID != kAudioObjectUnknown {
-            if let ioProcID {
-                AudioDeviceStop(aggregateID, ioProcID)
-                AudioDeviceDestroyIOProcID(aggregateID, ioProcID)
-            }
-            AudioHardwareDestroyAggregateDevice(aggregateID)
+            let status = AudioHardwareDestroyAggregateDevice(aggregateID)
+            detached = detached || status == noErr || status == kAudioHardwareBadObjectError
             aggregateID = AudioObjectID(kAudioObjectUnknown)
         }
-        ioProcID = nil
+        // Never free a callback's storage if HAL refused both detach operations.
+        if detached, let context {
+            context.pointee.params.release()
+            context.deinitialize(count: 1)
+            context.deallocate()
+        }
+        context = nil
         if tapID != kAudioObjectUnknown {
             AudioHardwareDestroyProcessTap(tapID)
             tapID = AudioObjectID(kAudioObjectUnknown)
@@ -195,61 +226,102 @@ private func softClip(_ x: Float) -> Float {
     return x < 0 ? -shaped : shaped
 }
 
-private func frameCount(_ buf: AudioBuffer) -> Int {
-    Int(buf.mDataByteSize) / (MemoryLayout<Float>.size * max(Int(buf.mNumberChannels), 1))
-}
-
-private func process(input: UnsafePointer<AudioBufferList>,
-                     output: UnsafeMutablePointer<AudioBufferList>,
-                     params: TapParameters,
-                     monitorOnly: Bool,
-                     state: inout DSPState) {
-    let inList = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
-    let outList = UnsafeMutableAudioBufferListPointer(output)
-
-    // Silence every output channel first; we only fill the first two.
-    for buf in outList {
-        if let data = buf.mData { memset(data, 0, Int(buf.mDataByteSize)) }
+private extension AudioBuffer {
+    var frames: Int {
+        guard mNumberChannels > 0 else { return 0 }
+        return Int(mDataByteSize) / (MemoryLayout<Float>.stride * Int(mNumberChannels))
     }
 
-    // The tap is the last input stream of the aggregate (the output device may contribute
-    // its own input streams, e.g. a headset microphone, before it). It is interleaved stereo.
-    guard let tapBuf = inList.last, let inData = tapBuf.mData?.assumingMemoryBound(to: Float.self),
-          let firstOut = outList.first else { return }
-    let inChannels = max(Int(tapBuf.mNumberChannels), 1)
+    func silence() {
+        if let mData { memset(mData, 0, Int(mDataByteSize)) }
+    }
+}
+
+// HAL supplies a variable-length C array starting at the final struct member.
+// A buffer view avoids generic CoreAudio collection metadata on the render thread.
+private func buffers(_ list: UnsafePointer<AudioBufferList>) -> UnsafeBufferPointer<AudioBuffer> {
+    let offset = MemoryLayout<AudioBufferList>.size - MemoryLayout<AudioBuffer>.size
+    let base = (UnsafeRawPointer(list) + offset).assumingMemoryBound(to: AudioBuffer.self)
+    return UnsafeBufferPointer(start: base, count: Int(list.pointee.mNumberBuffers))
+}
+
+@inline(__always)
+func process(input: UnsafePointer<AudioBufferList>, output: UnsafeMutablePointer<AudioBufferList>,
+             params: TapParameters, monitorOnly: Bool, state: inout DSPState) {
+    let inputs = buffers(input), outputs = buffers(UnsafePointer(output))
+    let metering = params.meteringEnabled.load(ordering: .relaxed)
+    let detect = params.detectSignal.load(ordering: .relaxed)
+
+    // The tap is the final input stream, after any disabled microphone streams.
+    guard let tap = inputs.last, let inData = tap.mData?.assumingMemoryBound(to: Float.self),
+          tap.frames > 0 else {
+        for buffer in outputs { buffer.silence() }
+        return
+    }
+    let inChannels = Int(tap.mNumberChannels)
     let rightIn = min(1, inChannels - 1)
-
-    // Output is normally one interleaved buffer; fall back to planar (one buffer per channel).
-    let outChannels = max(Int(firstOut.mNumberChannels), 1)
-    let planar = outChannels == 1 && outList.count >= 2
-    guard let outLeft = firstOut.mData?.assumingMemoryBound(to: Float.self) else { return }
-    let outRight = planar ? outList[1].mData?.assumingMemoryBound(to: Float.self) : nil
-
-    let frames = min(frameCount(tapBuf), frameCount(firstOut))
-    guard frames > 0 else { return }
-
+    var peak: Float = 0
     if monitorOnly {
-        // The app still plays normally; we only measure it (output stays silent).
-        var peak: Float = 0
-        for i in 0..<(frames * inChannels) { peak = max(peak, abs(inData[i])) }
-        if peak > 0 { params.reportInputSignal() }
-        params.report(peak: peak, reduction: 1)
+        for buffer in outputs { buffer.silence() }
+        guard metering || detect else { return }
+        for i in 0..<(tap.frames * inChannels) {
+            peak = max(peak, abs(inData[i]))
+            if !metering && peak > 0 { break }
+        }
+        if detect && peak > 0 { params.reportInputSignal() }
+        if metering { params.report(peak: peak, reduction: 1) }
         return
     }
 
-    let targetGain = params.gain
-    let limiterOn = params.limiterEnabled
-    let threshold = max(params.threshold, 0.001)
-    var peak: Float = 0
-    var deepest: Float = 1
-    var inputPeak: Float = 0
+    guard let first = outputs.first, let outLeft = first.mData?.assumingMemoryBound(to: Float.self),
+          first.frames > 0 else {
+        for buffer in outputs { buffer.silence() }
+        return
+    }
+    let outChannels = Int(first.mNumberChannels)
+    var frames = min(tap.frames, first.frames)
+    var outRight: UnsafeMutablePointer<Float>?
+    if outChannels == 1 && outputs.count >= 2 {
+        let right = outputs[1]
+        guard right.mNumberChannels == 1, let data = right.mData, right.frames > 0 else {
+            for buffer in outputs { buffer.silence() }
+            return
+        }
+        outRight = data.assumingMemoryBound(to: Float.self)
+        frames = min(frames, right.frames)
+    }
+    // Skip clearing only buffers that will be completely overwritten.
+    for i in 0..<outputs.count {
+        let buffer = outputs[i]
+        if i > 0 && (i != 1 || outRight == nil) || buffer.mNumberChannels > 2 ||
+            Int(buffer.mDataByteSize) != frames * Int(buffer.mNumberChannels) * MemoryLayout<Float>.stride {
+            buffer.silence()
+        }
+    }
 
+    let targetGain = Double(params.gain)
+    let limiterOn = params.limiterEnabled
+    if !limiterOn { state.envelope = 1 }
+    // The usual hidden stereo path has no per-frame control work and can vectorize.
+    if !metering && !detect && !limiterOn && inChannels == 2 && outChannels == 2 &&
+        state.currentGain == targetGain && targetGain <= 1 {
+        let gain = Float(targetGain)
+        for i in 0..<(frames * 2) { outLeft[i] = inData[i] * gain }
+        return
+    }
+    let threshold = max(params.threshold, 0.001)
+    var deepest: Float = 1
+    var heard = false
     for frame in 0..<frames {
-        state.currentGain += (targetGain - state.currentGain) * state.gainSmoothCoef
+        if state.currentGain != targetGain {
+            let delta = targetGain - state.currentGain
+            state.currentGain = abs(delta) <= 1e-6 ? targetGain : state.currentGain + delta * Double(state.gainSmoothCoef)
+        }
+        let gain = Float(state.currentGain)
         let inL = inData[frame * inChannels], inR = inData[frame * inChannels + rightIn]
-        inputPeak = max(inputPeak, abs(inL), abs(inR))
-        var l = inL * state.currentGain
-        var r = inR * state.currentGain
+        if detect && !heard { heard = inL != 0 || inR != 0 }
+        var l = inL * gain
+        var r = inR * gain
 
         if limiterOn {
             // Stereo-linked peak limiter: instant attack, smooth release.
@@ -262,18 +334,18 @@ private func process(input: UnsafePointer<AudioBufferList>,
             }
             l *= state.envelope
             r *= state.envelope
-            deepest = min(deepest, state.envelope)
-        } else {
-            state.envelope = 1
+            if metering { deepest = min(deepest, state.envelope) }
         }
 
-        l = softClip(l)
-        r = softClip(r)
-        peak = max(peak, abs(l), abs(r))
+        if gain > 1 {
+            l = softClip(l)
+            r = softClip(r)
+        }
+        if metering { peak = max(peak, abs(l), abs(r)) }
 
-        if planar {
+        if let outRight {
             outLeft[frame] = l
-            outRight?[frame] = r
+            outRight[frame] = r
         } else if outChannels >= 2 {
             outLeft[frame * outChannels] = l
             outLeft[frame * outChannels + 1] = r
@@ -282,6 +354,6 @@ private func process(input: UnsafePointer<AudioBufferList>,
         }
     }
 
-    if inputPeak > 0 { params.reportInputSignal() }
-    params.report(peak: peak, reduction: deepest)
+    if heard { params.reportInputSignal() }
+    if metering { params.report(peak: peak, reduction: deepest) }
 }

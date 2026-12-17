@@ -81,27 +81,23 @@ fi
 
 # --- Signing identity, chosen by name, never "the first match" ---
 identities() { $SECURITY find-identity -v -p codesigning | awk -F'"' -v kind="$1" 'index($2, kind) == 1 {print $2}'; }
-if (( RELEASE )); then
-    if [[ -n ${SIGN_IDENTITY:-} ]]; then
-        [[ $SIGN_IDENTITY == "Developer ID Application:"* ]] || fail "SIGN_IDENTITY must be a Developer ID Application identity for --release"
-        IDENTITY=$SIGN_IDENTITY
-    else
-        MATCHES=("${(@f)$(identities "Developer ID Application:")}")
-        MATCHES=(${MATCHES:#})
-        (( ${#MATCHES} == 1 )) || fail "need exactly one Developer ID Application identity, found ${#MATCHES}:${(j:, :)MATCHES:+ ${(j:, :)MATCHES}}; set SIGN_IDENTITY"
+IDENTITY=${SIGN_IDENTITY:-}
+if [[ -z $IDENTITY ]]; then
+    kind="Apple Development:"
+    (( RELEASE )) && kind="Developer ID Application:"
+    MATCHES=("${(@f)$(identities "$kind")}")
+    MATCHES=(${MATCHES:#})
+    if (( ${#MATCHES} == 1 )); then
         IDENTITY=${MATCHES[1]}
-    fi
-else
-    if [[ -n ${SIGN_IDENTITY:-} ]]; then
-        IDENTITY=$SIGN_IDENTITY
+    elif (( RELEASE )); then
+        fail "need exactly one Developer ID Application identity, found ${#MATCHES}: ${(j:, :)MATCHES}; set SIGN_IDENTITY"
+    elif (( ${#MATCHES} == 0 )); then
+        IDENTITY=-
     else
-        MATCHES=("${(@f)$(identities "Apple Development:")}")
-        MATCHES=(${MATCHES:#})
-        if (( ${#MATCHES} == 1 )); then IDENTITY=${MATCHES[1]}
-        elif (( ${#MATCHES} == 0 )); then IDENTITY=-
-        else fail "several Apple Development identities (${(j:, :)MATCHES}); set SIGN_IDENTITY"
-        fi
+        fail "several Apple Development identities (${(j:, :)MATCHES}); set SIGN_IDENTITY"
     fi
+elif (( RELEASE )) && [[ $IDENTITY != "Developer ID Application:"* ]]; then
+    fail "SIGN_IDENTITY must be a Developer ID Application identity for --release"
 fi
 
 # --- Build ---
@@ -173,7 +169,7 @@ check_entitlements() {
 $CODESIGN --verify --deep --strict "$APP" || fail "codesign verification failed"
 check_entitlements "$APP"
 SIGNATURE=$($CODESIGN -dv "$APP" 2>&1)
-[[ $SIGNATURE == *'flags='*'(runtime)'* ]] || fail "hardened runtime is not enabled"
+[[ $SIGNATURE == *'flags='*'(runtime)'* || ($IDENTITY == - && $SIGNATURE == *'flags='*'(adhoc,runtime)'*) ]] || fail "hardened runtime is not enabled"
 echo "Built $APP $VERSION ($BUILD), signed with: $IDENTITY"
 (( RELEASE )) || exit 0
 
