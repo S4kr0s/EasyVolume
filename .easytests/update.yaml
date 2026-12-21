@@ -1,12 +1,14 @@
 # manual trigger only (no `on:`): it signs with the Developer ID identity in the Mac mini's login keychain and opens
-# app windows (the ui slot) for about 5 minutes, so it runs before a release (etest run easyvolume.update), not on every push.
+# app windows for about 5 minutes, so it runs before a release (etest run easyvolume.update), not on every push.
 # Nothing is notarized, uploaded or published: build.sh --release --local with throwaway Sparkle keys, a local appcast on 127.0.0.1.
 id: easyvolume.update
 name: Signed Sparkle update (local appcast)
 kind: e2e
 targets: [mac]
 needs: {host: mac-mini-von-philipp}
-slots: ui
+# slots: simulator, not ui: the Mac mini offers no ui slot (headless, simulator, game), and the update alerts
+# take the screen the way a simulator does, so it must not overlap a simulator or game run.
+slots: simulator
 setup: [swift build]
 runner: {adapter: generic, cwd: ., command: Scripts/etest-update.sh}
 shard: none
