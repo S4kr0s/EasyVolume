@@ -1,11 +1,28 @@
-# trigger off until green: not run, manual suite needing a disposable account, two apps playing tones and a signed build (test rework, Dec 2026)
+# manual trigger only (no `on:`): a person runs this checklist before a release (etest run easyvolume.capture). It needs
+# a signed build (macOS ties System Audio Recording to the signature), two apps playing sound and a TCC revocation, none of
+# which an agent or a worker can do: granting the permission back takes a click in System Settings.
 id: easyvolume.capture
 name: Signed audio capture and revocation
 kind: manual
 targets: [mac]
-setup: []
 manual:
+  - key: setup
+    instruction: >-
+      On a disposable Mac account (or one whose EasyVolume permission you may reset), open a Developer ID signed EasyVolume:
+      the latest release, or `./build.sh --release --local` from the commit under test. Play continuous sound in two apps,
+      e.g. Music and a video in Safari.
+    expect: Both apps appear in the EasyVolume panel. Nothing is asked yet and both play at their normal level.
   - key: capture
-    instruction: On a disposable Mac account play different tones in two apps. Change the level of one, revoke capture permission, then restore it.
-    expect: Only the chosen app changes level. Revocation releases the tap and regular playback recovers.
+    instruction: Move one app's slider to about 20%. Allow System Audio Recording if macOS asks.
+    expect: Only that app gets quieter; the other keeps its level. No gap, crackle or doubled sound in either app.
+  - key: revoke
+    instruction: >-
+      In System Settings > Privacy & Security > Screen & System Audio Recording, turn EasyVolume off
+      (or run `tccutil reset AudioCapture de.sakros.EasyVolume`). Keep both apps playing.
+    expect: >-
+      Within a few seconds the panel shows the System Audio Recording note and the lowered app plays at its normal level
+      again (the tap is released). Neither app goes silent.
+  - key: restore
+    instruction: Turn EasyVolume back on in the same list (or use Open System Settings / Ask again in the panel), then move the slider again.
+    expect: The note goes away and the slider changes only that app's level again, without restarting EasyVolume or the apps.
 budget: {tests: 20m}
