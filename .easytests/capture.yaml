@@ -8,8 +8,9 @@ targets: [mac]
 manual:
   - key: setup
     instruction: >-
-      On a disposable Mac account (or one whose EasyVolume permission you may reset), open a Developer ID signed EasyVolume:
-      the latest release, or `./build.sh --release --local` from the commit under test. Play continuous sound in two apps,
+      On a disposable Mac account (or one whose EasyVolume permission you may reset), open a signed EasyVolume: the latest
+      release, or `./build.sh` from the commit under test (it signs with your Apple Development identity; an ad-hoc build
+      loses the permission on every rebuild). Play continuous sound in two apps,
       e.g. Music and a video in Safari.
     expect: Both apps appear in the EasyVolume panel. Nothing is asked yet and both play at their normal level.
   - key: capture
