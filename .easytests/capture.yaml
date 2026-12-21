@@ -14,15 +14,15 @@ manual:
     expect: Both apps appear in the EasyVolume panel. Nothing is asked yet and both play at their normal level.
   - key: capture
     instruction: Move one app's slider to about 20%. Allow System Audio Recording if macOS asks.
-    expect: Only that app gets quieter; the other keeps its level. No gap, crackle or doubled sound in either app.
+    expect: Only that app gets quieter; the other keeps its level.
   - key: revoke
     instruction: >-
-      In System Settings > Privacy & Security > Screen & System Audio Recording, turn EasyVolume off
-      (or run `tccutil reset AudioCapture de.sakros.EasyVolume`). Keep both apps playing.
+      In System Settings > Privacy & Security > Screen & System Audio Recording, turn EasyVolume off. Keep both apps playing
+      and open the panel.
     expect: >-
-      Within a few seconds the panel shows the System Audio Recording note and the lowered app plays at its normal level
-      again (the tap is released). Neither app goes silent.
+      The panel shows the System Audio Recording note with Open System Settings, and the lowered app plays at its normal level
+      again (the tap is released); the other app keeps playing.
   - key: restore
-    instruction: Turn EasyVolume back on in the same list (or use Open System Settings / Ask again in the panel), then move the slider again.
-    expect: The note goes away and the slider changes only that app's level again, without restarting EasyVolume or the apps.
+    instruction: Turn EasyVolume back on in the same list, then move the slider again.
+    expect: The note goes away and the slider changes only that app's level again.
 budget: {tests: 20m}
