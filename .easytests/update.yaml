@@ -1,11 +1,14 @@
-# trigger off until green: not run, needs a logged-in worker with SIGN_IDENTITY and a signed app at SIGNED_SOURCE_APP (test rework, Dec 2026)
+# manual trigger only (no `on:`): it signs with the Developer ID identity in the Mac mini's login keychain and opens
+# app windows (the ui slot) for about 5 minutes, so it runs before a release (etest run easyvolume.update), not on every push.
+# Nothing is notarized, uploaded or published: build.sh --release --local with throwaway Sparkle keys, a local appcast on 127.0.0.1.
 id: easyvolume.update
-name: Signed update on a disposable account
+name: Signed Sparkle update (local appcast)
 kind: e2e
 targets: [mac]
+needs: {host: mac-mini-von-philipp}
 slots: ui
-env: {SIGN_IDENTITY: '${SIGN_IDENTITY}', SIGNED_SOURCE_APP: '${SIGNED_SOURCE_APP}'}
-setup: [test -d "$SIGNED_SOURCE_APP", swift build]
-runner: {adapter: generic, cwd: ., command: Scripts/check-update.sh --identity "$SIGN_IDENTITY" "$SIGNED_SOURCE_APP"}
+setup: [swift build]
+runner: {adapter: generic, cwd: ., command: Scripts/etest-update.sh}
 shard: none
-budget: {tests: 45m}
+budget: {tests: 20m}
+deadline: 60m
