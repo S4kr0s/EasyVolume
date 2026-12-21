@@ -1,4 +1,4 @@
-# manual trigger only (no `on:`): a person runs this checklist before a release (etest run easyvolume.capture). It needs
+# manual trigger only (no `on:`): a person runs this checklist before a release (etest run easyvolume.capture --manual). It needs
 # a signed build (macOS ties System Audio Recording to the signature), two apps playing sound and a TCC revocation, none of
 # which an agent or a worker can do: granting the permission back takes a click in System Settings.
 id: easyvolume.capture
