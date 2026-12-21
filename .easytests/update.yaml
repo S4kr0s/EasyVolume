@@ -12,5 +12,5 @@ slots: simulator
 setup: [swift build]
 runner: {adapter: generic, cwd: ., command: Scripts/etest-update.sh}
 shard: none
-budget: {tests: 20m}
+budget: {tests: 20m, test: 20m} # one command is one test (build ~20 s, 13 update checks ~40 s on the mini)
 deadline: 60m
